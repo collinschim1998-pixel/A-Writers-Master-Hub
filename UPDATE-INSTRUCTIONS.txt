@@ -1,0 +1,13 @@
+A WRITERS MASTER HUB — UPDATED ORDER MANAGEMENT
+
+1. Stop your old local server (Ctrl+C in its black Command Prompt).
+2. Back up your existing website's data folder to a separate place.
+3. Run APPLY_UPDATE_WINDOWS.bat from this EXTRACTED update folder.
+4. Press Enter to accept C:\Users\Administrator\Downloads\A-Writers-Master-Hub only if it is your installed site.
+5. Type YES and press Enter when prompted.
+6. Confirm SUCCESS. The update does NOT delete data/hub.sqlite or data/uploads.
+7. Restart the ORIGINAL website with START_HERE_WINDOWS.bat. In Chrome reload with Ctrl+Shift+R.
+8. Test bidder order entry, editor preparation/attachments, assignment, revision and admin paid/unpaid controls.
+
+If an error occurs: keep the data folder and send the exact COPY ERROR message.
+For full details, read README.md.

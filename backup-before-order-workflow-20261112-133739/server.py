@@ -1,0 +1,1215 @@
+"""A Writers Master Hub: functional local multi-user project portal.
+Run: python -m uvicorn server:app --host 127.0.0.1 --port 8000
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import uuid
+import sqlite3
+import time
+from datetime import date, datetime, timezone, timedelta
+import asyncio
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request, Response, UploadFile, File, Form
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+HERE = Path(__file__).resolve().parent
+DATABASE = Path(os.environ.get('AWH_DB', str(HERE / 'data' / 'hub.sqlite')))
+DATABASE.parent.mkdir(parents=True, exist_ok=True)
+SESSION_SECONDS = 7 * 24 * 3600
+PASSWORD_ROUNDS = 250_000
+SERVICES = ['Proofreading & Editing', 'Research Guidance', 'Citation Formatting', 'Document Formatting', 'Writing Coaching', 'Quality Review']
+PENDING_SERVICE = 'Pending editor details'
+VALID_STATUSES = ['New', 'Assigned', 'In Progress', 'In Review', 'Revision Requested', 'Approved', 'Delivered', 'Finished', 'Cancelled']
+UPLOAD_FOLDER = DATABASE.parent / 'uploads'
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+ALLOWED_FILE_TYPES = {'.pdf', '.doc', '.docx', '.ppt', '.pptx', '.xls', '.xlsx', '.txt', '.rtf', '.csv', '.png', '.jpg', '.jpeg', '.odt', '.odp'}
+FILE_CATEGORIES = {'instructions', 'reference', 'feedback', 'draft', 'final', 'revision'}
+
+app = FastAPI(title='A Writers Master Hub', docs_url=None, redoc_url=None)
+app.mount('/assets', StaticFiles(directory=str(HERE / 'assets')), name='assets')
+
+
+def db():
+    conn = sqlite3.connect(str(DATABASE), timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA foreign_keys=ON')
+    conn.execute('PRAGMA busy_timeout=5000')
+    return conn
+
+
+def initialize():
+    # Preserve existing account IDs and all current orders.
+    con = sqlite3.connect(str(DATABASE), timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute('PRAGMA foreign_keys=OFF')  # Only during the controlled users-table migration.
+    try:
+        con.executescript('''
+        CREATE TABLE IF NOT EXISTS users (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('admin','editor','writer','client','bidder','account_owner')),
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+          token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+          csrf_token TEXT NOT NULL, expires_at INTEGER NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS tasks (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          title TEXT NOT NULL, service TEXT NOT NULL, instructions TEXT NOT NULL,
+          deadline TEXT NOT NULL, priority TEXT NOT NULL,
+          created_by INTEGER NOT NULL, writer_id INTEGER,
+          status TEXT NOT NULL DEFAULT 'New', work_note TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          FOREIGN KEY (created_by) REFERENCES users(id),
+          FOREIGN KEY (writer_id) REFERENCES users(id)
+        );
+        CREATE TABLE IF NOT EXISTS notifications (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL, task_id INTEGER,
+          text TEXT NOT NULL, read_at TEXT, created_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+          body TEXT NOT NULL, created_at TEXT NOT NULL,
+          FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id)
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+          name TEXT PRIMARY KEY, value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS task_files (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id INTEGER NOT NULL,
+          uploader_id INTEGER NOT NULL,
+          category TEXT NOT NULL,
+          original_name TEXT NOT NULL,
+          stored_name TEXT NOT NULL UNIQUE,
+          size_bytes INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY (uploader_id) REFERENCES users(id)
+        );
+        CREATE INDEX IF NOT EXISTS ix_task_files_task ON task_files(task_id);
+        CREATE INDEX IF NOT EXISTS ix_tasks_writer ON tasks(writer_id);
+        CREATE INDEX IF NOT EXISTS ix_notifications_user ON notifications(user_id,read_at);
+        CREATE INDEX IF NOT EXISTS ix_messages_task ON messages(task_id);
+        ''')
+        existing_schema = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()['sql']
+        fields = {r['name'] for r in con.execute('PRAGMA table_info(tasks)').fetchall()}
+        additions = {
+            'unit_type': "TEXT NOT NULL DEFAULT 'Pages'",
+            'quantity': 'INTEGER NOT NULL DEFAULT 1',
+            'cpp_kes': 'REAL NOT NULL DEFAULT 0',
+            'order_usd': 'REAL NOT NULL DEFAULT 0',
+            'usd_kes_rate': 'REAL NOT NULL DEFAULT 123',
+            'bidder_id': 'INTEGER REFERENCES users(id)',
+            'commission_pct': 'REAL NOT NULL DEFAULT 10',
+            'writer_paid_at': 'TEXT',
+            'bidder_paid_at': 'TEXT',
+            'order_number': 'TEXT',
+            'received_date': "TEXT NOT NULL DEFAULT ''",
+            'prepared_at': 'TEXT',
+            'cancelled_at': 'TEXT',
+            'cancelled_by': 'INTEGER',
+            'cancel_reason': "TEXT NOT NULL DEFAULT ''",
+            'client_paid_at': 'TEXT',
+            'deadline_alert_sent_at': 'TEXT',
+            'paper_type': "TEXT NOT NULL DEFAULT 'Other'",
+            'subject': "TEXT NOT NULL DEFAULT 'General'",
+            'word_count': 'INTEGER NOT NULL DEFAULT 0',
+            'citation_format': "TEXT NOT NULL DEFAULT 'Not specified'",
+            'source_count': 'INTEGER NOT NULL DEFAULT 0',
+            'work_service': "TEXT NOT NULL DEFAULT 'Writing'"
+        }
+        needs_change = "'bidder'" not in existing_schema or "'account_owner'" not in existing_schema or bool(additions.keys() - fields)
+        if needs_change and DATABASE.exists():
+            from shutil import copyfile
+            backup = DATABASE.with_name('hub-before-finance-update.sqlite')
+            if not backup.exists():
+                backup_con = sqlite3.connect(str(backup))
+                try:
+                    con.backup(backup_con)
+                finally:
+                    backup_con.close()
+        if "'bidder'" not in existing_schema:
+            con.execute('BEGIN')
+            con.execute('''CREATE TABLE users_finance_new (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+              password_hash TEXT NOT NULL,
+              role TEXT NOT NULL CHECK (role IN ('admin','editor','writer','client','bidder','account_owner')),
+              created_at TEXT NOT NULL
+            )''')
+            con.execute('INSERT INTO users_finance_new SELECT id,name,email,password_hash,role,created_at FROM users')
+            con.execute('DROP TABLE users')
+            con.execute('ALTER TABLE users_finance_new RENAME TO users')
+            con.commit()
+        # Add account-owner login permissions while preserving existing user IDs and sessions.
+        if "'account_owner'" not in existing_schema:
+            con.execute('BEGIN')
+            con.execute('''CREATE TABLE users_owners_new (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+              password_hash TEXT NOT NULL,
+              role TEXT NOT NULL CHECK (role IN ('admin','editor','writer','client','bidder','account_owner')),
+              created_at TEXT NOT NULL
+            )''')
+            con.execute('INSERT INTO users_owners_new SELECT id,name,email,password_hash,role,created_at FROM users')
+            con.execute('DROP TABLE users')
+            con.execute('ALTER TABLE users_owners_new RENAME TO users')
+            con.commit()
+        con.executescript('''
+        CREATE TABLE IF NOT EXISTS source_accounts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          label TEXT NOT NULL UNIQUE,
+          platform TEXT NOT NULL DEFAULT '',
+          owner_user_id INTEGER REFERENCES users(id),
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS quality_reviews (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id INTEGER NOT NULL REFERENCES tasks(id),
+          file_id INTEGER REFERENCES task_files(id),
+          reviewer_id INTEGER NOT NULL REFERENCES users(id),
+          ai_percentage REAL,
+          grammar_issues INTEGER,
+          note TEXT NOT NULL DEFAULT '',
+          checked_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_quality_task ON quality_reviews(task_id);
+        CREATE TABLE IF NOT EXISTS fines (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          recipient_id INTEGER NOT NULL REFERENCES users(id),
+          order_id INTEGER REFERENCES tasks(id),
+          amount_kes REAL NOT NULL CHECK (amount_kes>0),
+          reason TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'Open' CHECK(status IN ('Open','Waived')),
+          created_by INTEGER NOT NULL REFERENCES users(id),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_fines_recipient ON fines(recipient_id,status);
+        ''')
+        additions.update({
+            'source_account_id':'INTEGER REFERENCES source_accounts(id)',
+            'delivered_at':'TEXT',
+            'hold_release_at':'TEXT'
+        })
+        for field, definition in additions.items():
+            if field not in fields:
+                con.execute(f'ALTER TABLE tasks ADD COLUMN {field} {definition}')
+        # Older orders keep their existing numeric IDs and receive unique searchable order numbers.
+        con.execute("UPDATE tasks SET order_number='AWM-' || printf('%06d',id) WHERE order_number IS NULL OR trim(order_number)=''")
+        con.execute("UPDATE tasks SET received_date=substr(created_at,1,10) WHERE received_date IS NULL OR received_date=''")
+        con.execute("UPDATE tasks SET prepared_at=created_at WHERE prepared_at IS NULL AND (writer_id IS NOT NULL OR (length(trim(instructions)) >= 10 AND length(trim(deadline)) = 10)) AND service<>?", (PENDING_SERVICE,))
+        con.execute('CREATE UNIQUE INDEX IF NOT EXISTS ix_tasks_order_number ON tasks(order_number COLLATE NOCASE)')
+        con.execute("INSERT OR IGNORE INTO settings(name,value) VALUES('usd_kes_rate','123')")
+        con.execute('CREATE INDEX IF NOT EXISTS ix_tasks_bidder ON tasks(bidder_id)')
+        con.commit()
+        violations = con.execute('PRAGMA foreign_key_check').fetchall()
+        if violations:
+            raise RuntimeError(f'Existing database has broken references: {len(violations)}')
+    finally:
+        con.close()
+
+initialize()
+
+
+def timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def password_hash(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    result = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, PASSWORD_ROUNDS)
+    return f'pbkdf2_sha256${PASSWORD_ROUNDS}${salt.hex()}${result.hex()}'
+
+
+def verify_password(password: str, saved: str) -> bool:
+    try:
+        method, rounds, salt, expected = saved.split('$')
+        if method != 'pbkdf2_sha256':
+            return False
+        computed = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), bytes.fromhex(salt), int(rounds))
+        return hmac.compare_digest(computed, bytes.fromhex(expected))
+    except (ValueError, TypeError):
+        return False
+
+
+def check_password(password: str) -> None:
+    if len(password) < 10 or len(password) > 128:
+        raise HTTPException(400, 'Password must contain 10–128 characters.')
+    if not any(c.isalpha() for c in password) or not any(c.isdigit() for c in password):
+        raise HTTPException(400, 'Use at least one letter and one number in your password.')
+
+
+def check_name(name: str) -> str:
+    name = name.strip()
+    if not 2 <= len(name) <= 90:
+        raise HTTPException(400, 'Name must contain 2–90 characters.')
+    return name
+
+
+def check_email(email: str) -> str:
+    email = email.strip().lower()
+    if len(email) > 180 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
+        raise HTTPException(400, 'Enter a valid email address.')
+    return email
+
+
+def create_user(con: sqlite3.Connection, name: str, email: str, password: str, role: str) -> int:
+    name, email = check_name(name), check_email(email)
+    check_password(password)
+    if role not in {'admin', 'editor', 'writer', 'client', 'bidder', 'account_owner'}:
+        raise HTTPException(400, 'Invalid role.')
+    try:
+        cur = con.execute('INSERT INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',
+                          (name, email, password_hash(password), role, timestamp()))
+        return cur.lastrowid
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, 'An account with this email already exists.')
+
+
+def safe_user(u: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    return {k: u[k] for k in ('id', 'name', 'email', 'role')}
+
+
+def session_request(request: Request, csrf: bool = False) -> tuple[sqlite3.Connection, sqlite3.Row]:
+    token = request.cookies.get('awh_session')
+    if not token:
+        raise HTTPException(401, 'Please log in to continue.')
+    con = db()
+    hashed = hashlib.sha256(token.encode()).hexdigest()
+    user = con.execute('''SELECT users.*, sessions.csrf_token, sessions.expires_at
+                      FROM sessions JOIN users ON users.id = sessions.user_id
+                      WHERE sessions.token_hash = ?''', (hashed,)).fetchone()
+    if not user or user['expires_at'] <= int(time.time()):
+        con.close()
+        raise HTTPException(401, 'Your session has expired. Please log in again.')
+    if csrf and not hmac.compare_digest(request.headers.get('x-csrf-token',''), user['csrf_token']):
+        con.close()
+        raise HTTPException(403, 'Security token missing. Refresh the page and retry.')
+    return con, user
+
+
+def authorize(user: sqlite3.Row, allowed: set[str]) -> None:
+    if user['role'] not in allowed:
+        raise HTTPException(403, 'Your account does not have permission to do that.')
+
+
+def issue_session(con: sqlite3.Connection, response: Response, user_id: int):
+    token = secrets.token_urlsafe(40)
+    csrf = secrets.token_urlsafe(28)
+    con.execute('INSERT INTO sessions(token_hash,user_id,csrf_token,expires_at) VALUES(?,?,?,?)',
+                (hashlib.sha256(token.encode()).hexdigest(), user_id, csrf, int(time.time()) + SESSION_SECONDS))
+    secure = os.environ.get('AWH_SECURE_COOKIES', '0') == '1'
+    response.set_cookie('awh_session', token, max_age=SESSION_SECONDS, path='/',
+                        secure=secure, httponly=True, samesite='lax')
+    return csrf
+
+
+def notify(con: sqlite3.Connection, recipients: list[int], text: str, task_id: int | None = None):
+    for uid in set(recipients):
+        if uid:
+            con.execute('INSERT INTO notifications(user_id,task_id,text,created_at) VALUES(?,?,?,?)',
+                        (uid, task_id, text, timestamp()))
+
+
+def managers(con: sqlite3.Connection) -> list[int]:
+    return [u['id'] for u in con.execute("SELECT id FROM users WHERE role IN ('admin','editor')")]
+
+
+def visible_tasks_sql(user: sqlite3.Row) -> tuple[str, list[Any]]:
+    if user['role'] in ('admin', 'editor'):
+        return '1=1', []
+    if user['role'] == 'writer':
+        return 't.writer_id=?', [user['id']]
+    if user['role'] == 'bidder':
+        return 't.bidder_id=?', [user['id']]
+    if user['role'] == 'account_owner':
+        return 't.source_account_id IN (SELECT id FROM source_accounts WHERE owner_user_id=?)', [user['id']]
+    return 't.created_by=?', [user['id']]
+
+
+def fetch_task(con: sqlite3.Connection, tid: int, user: sqlite3.Row):
+    clause, params = visible_tasks_sql(user)
+    task = con.execute(f'''SELECT t.*, c.name AS created_by_name, w.name AS writer_name, b.name AS bidder_name, sa.label AS source_account_name, sa.platform AS source_platform
+                          FROM tasks t JOIN users c ON c.id=t.created_by
+                          LEFT JOIN users w ON w.id=t.writer_id
+                          LEFT JOIN users b ON b.id=t.bidder_id
+                          LEFT JOIN source_accounts sa ON sa.id=t.source_account_id
+                          WHERE t.id=? AND {clause}''', [tid] + params).fetchone()
+    if not task:
+        raise HTTPException(404, 'Task not found or access denied.')
+    return task
+
+
+def money(v) -> Decimal:
+    try:
+        d = Decimal(str(v))
+        if not d.is_finite(): raise ValueError()
+        return d.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    except (ValueError, InvalidOperation, TypeError):
+        raise HTTPException(400, 'Enter a valid monetary amount.')
+
+
+def validate_money(value, *, positive=False, label='Amount') -> float:
+    amount = money(value)
+    if (amount <= 0 if positive else amount < 0) or amount > Decimal('100000000'):
+        raise HTTPException(400, f'{label} must be {"greater than zero" if positive else "zero or greater"} and within the allowed range.')
+    return float(amount)
+
+
+def current_rate(con):
+    return float(con.execute("SELECT value FROM settings WHERE name='usd_kes_rate'").fetchone()['value'])
+
+
+def task_dict(t: sqlite3.Row, role: str) -> dict[str, Any]:
+    obj = dict(t)
+    obj['prepared'] = bool(obj.get('prepared_at'))
+    obj['has_writer'] = bool(obj.get('writer_id'))
+    value = money(obj['order_usd']) * money(obj['usd_kes_rate'])
+    revenue = value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    writer = (Decimal(obj['quantity']) * money(obj['cpp_kes'])).quantize(Decimal('0.01')) if obj['writer_id'] else Decimal('0')
+    bidder = (revenue * money(obj['commission_pct']) / 100).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) if obj['bidder_id'] else Decimal('0')
+    # Cancelled entries remain in the audit log but are never counted as payable earnings.
+    if obj['status'] == 'Cancelled':
+        revenue = writer = bidder = Decimal('0')
+    now = datetime.now(timezone.utc)
+    release_at = obj.get('hold_release_at')
+    if obj['status'] == 'Cancelled':
+        revenue_stage = 'Cancelled'
+    elif not obj.get('client_paid_at'):
+        revenue_stage = 'Pending'
+    elif release_at and datetime.fromisoformat(release_at) > now:
+        revenue_stage = 'On Hold'
+    else:
+        revenue_stage = 'Available'
+    obj['revenue_stage'] = revenue_stage
+    obj['client_paid'] = bool(obj.get('client_paid_at'))
+    obj.update({'revenue_kes': float(revenue), 'writer_pay_kes': float(writer),
+                'bidder_commission_kes': float(bidder), 'owner_balance_kes': float(revenue - writer - bidder)})
+    if role == 'writer':
+        for field in ('order_usd','usd_kes_rate','bidder_id','bidder_name','commission_pct', 'revenue_kes','bidder_commission_kes','owner_balance_kes','bidder_paid_at'):
+            obj.pop(field, None)
+    elif role == 'bidder':
+        for field in ('cpp_kes','writer_pay_kes','writer_paid_at','owner_balance_kes','writer_id','writer_name'):
+            obj.pop(field, None)
+    elif role in ('client','account_owner'):
+        for field in (('order_usd','usd_kes_rate','bidder_id','bidder_name','commission_pct','revenue_kes','writer_pay_kes','cpp_kes','bidder_commission_kes','owner_balance_kes','writer_paid_at','bidder_paid_at') if role == 'client' else ('writer_pay_kes','cpp_kes','bidder_commission_kes','owner_balance_kes','writer_paid_at','bidder_paid_at')):
+            obj.pop(field, None)
+    elif role == 'editor':
+        obj.pop('owner_balance_kes', None)
+        obj.pop('writer_paid_at', None)
+        obj.pop('bidder_paid_at', None)
+    if role == 'account_owner':
+        for field in ('instructions','work_note','writer_name','created_by_name','bidder_name'):
+            obj.pop(field,None)
+    return obj
+
+
+class Credentials(BaseModel):
+    email: str
+    password: str
+
+class Registration(Credentials):
+    name: str
+
+class StaffRegistration(Registration):
+    role: str
+
+class TaskCreate(BaseModel):
+    order_number: str = ''
+    received_date: str = ''
+    title: str = ''
+    service: str = ''
+    instructions: str = ''
+    deadline: str = ''
+    priority: str = 'Normal'
+    writer_id: int | None = None
+    unit_type: str = 'Pages'
+    quantity: int = Field(default=1, ge=1, le=10000)
+    cpp_kes: float = 0
+    order_usd: float = 0
+    usd_kes_rate: float | None = None
+    bidder_id: int | None = None
+    source_account_id: int | None = None
+
+class PrepareOrder(BaseModel):
+    title: str
+    service: str
+    instructions: str
+    deadline: str
+    paper_type: str = 'Other'
+    subject: str = 'General'
+    word_count: int = Field(default=0, ge=0, le=2000000)
+    citation_format: str = 'Not specified'
+    source_count: int = Field(default=0, ge=0, le=10000)
+    work_service: str = 'Writing'
+
+class CancelOrder(BaseModel):
+    reason: str = Field(min_length=8, max_length=1500)
+
+class Assign(BaseModel):
+    writer_id: int
+    unit_type: str = 'Pages'
+    quantity: int = Field(default=1, ge=1, le=10000)
+    cpp_kes: float = Field(gt=0)
+    order_usd: float = Field(ge=0)
+    bidder_id: int | None = None
+
+class RateChange(BaseModel):
+    usd_kes_rate: float = Field(gt=0, le=10000)
+
+class PayoutChange(BaseModel):
+    recipient: str
+    paid: bool
+
+class StatusChange(BaseModel):
+    status: str
+    note: str = ''
+
+class NewMessage(BaseModel):
+    body: str
+
+class FineCreate(BaseModel):
+    recipient_id: int
+    order_id: int | None = None
+    amount_kes: float = Field(gt=0)
+    reason: str = Field(min_length=5, max_length=500)
+
+class FineChange(BaseModel):
+    status: str
+
+class SourceAccountCreate(BaseModel):
+    label: str = Field(min_length=2, max_length=100)
+    platform: str = Field(default='', max_length=80)
+    owner_user_id: int | None = None
+
+class SourceAccountUpdate(BaseModel):
+    active: bool | None = None
+    owner_user_id: int | None = None
+    label: str | None = None
+    platform: str | None = None
+
+class QualityReviewCreate(BaseModel):
+    file_id: int | None = None
+    ai_percentage: float | None = Field(default=None, ge=0, le=100)
+    grammar_issues: int | None = Field(default=None, ge=0, le=10000)
+    note: str = Field(default='', max_length=2000)
+
+
+@app.get('/')
+def index():
+    return FileResponse(HERE / 'index.html')
+
+@app.get('/api/me')
+def me(request: Request):
+    con, u = session_request(request)
+    try:
+        unread = con.execute('SELECT count(*) AS n FROM notifications WHERE user_id=? AND read_at IS NULL', (u['id'],)).fetchone()['n']
+        return {'user': safe_user(u), 'csrf': u['csrf_token'], 'unread': unread}
+    finally: con.close()
+
+@app.post('/api/register', status_code=201)
+def register(data: Registration, response: Response):
+    with db() as con:
+        uid = create_user(con, data.name, data.email, data.password, 'client')
+        csrf = issue_session(con, response, uid)
+        user = con.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()
+    return {'user': safe_user(user), 'csrf': csrf}
+
+@app.post('/api/login')
+def login(data: Credentials, response: Response):
+    with db() as con:
+        u = con.execute('SELECT * FROM users WHERE email=?', (check_email(data.email),)).fetchone()
+        if not u or not verify_password(data.password, u['password_hash']):
+            raise HTTPException(401, 'Incorrect email or password.')
+        csrf = issue_session(con, response, u['id'])
+    return {'user': safe_user(u), 'csrf': csrf}
+
+@app.post('/api/logout')
+def logout(request: Request, response: Response):
+    con, u = session_request(request, csrf=True)
+    with con:
+        con.execute('DELETE FROM sessions WHERE token_hash=?',
+                    (hashlib.sha256(request.cookies['awh_session'].encode()).hexdigest(),))
+    con.close()
+    response.delete_cookie('awh_session', path='/')
+    return {'ok': True}
+
+@app.get('/api/users')
+def users(request: Request):
+    con, u = session_request(request)
+    try:
+        authorize(u, {'admin', 'editor'})
+        if u['role'] == 'editor':
+            return [safe_user(x) for x in con.execute("SELECT * FROM users WHERE role IN ('writer','bidder') ORDER BY role,name")]
+        return [safe_user(x) for x in con.execute('SELECT * FROM users ORDER BY role,name')]
+    finally: con.close()
+
+@app.post('/api/users', status_code=201)
+def add_user(data: StaffRegistration, request: Request):
+    con, u = session_request(request, csrf=True)
+    try:
+        authorize(u, {'admin'})
+        if data.role not in {'writer', 'editor', 'client', 'bidder', 'account_owner'}:
+            raise HTTPException(400, 'Only the site owner can create staff. Additional administrators cannot be added here.')
+        with con:
+            uid = create_user(con, data.name, data.email, data.password, data.role)
+            notify(con, [uid], 'Welcome to A Writers Master Hub. Your account is ready.')
+            usr = con.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()
+        return safe_user(usr)
+    finally: con.close()
+
+def source_account_view(con, row):
+    out = dict(row)
+    tasks = con.execute("SELECT * FROM tasks WHERE source_account_id=? AND status<>'Cancelled'", (row['id'],)).fetchall()
+    revenue = [task_dict(t,'admin') for t in tasks]
+    out.update({'orders':len(tasks),'revenue_usd':round(sum(float(t['order_usd']) for t in tasks),2),
+                'pending_kes':round(sum(t['revenue_kes'] for t in revenue if t['revenue_stage']=='Pending'),2),
+                'on_hold_kes':round(sum(t['revenue_kes'] for t in revenue if t['revenue_stage']=='On Hold'),2),
+                'available_kes':round(sum(t['revenue_kes'] for t in revenue if t['revenue_stage']=='Available'),2)})
+    coming=[datetime.fromisoformat(t['hold_release_at']) for t in tasks if t['hold_release_at'] and task_dict(t,'admin')['revenue_stage']=='On Hold']
+    out['next_release_at']=min(coming).isoformat() if coming else None
+    return out
+
+@app.get('/api/source-accounts')
+def source_accounts(request: Request):
+    con,u=session_request(request)
+    try:
+        if u['role'] == 'admin':
+            clause, args='1=1',[]
+        elif u['role'] == 'account_owner':
+            clause,args='sa.owner_user_id=?',[u['id']]
+        elif u['role'] in ('editor','bidder'):
+            clause,args='sa.active=1',[]
+        else:
+            raise HTTPException(403,'Accounts are not available to your role.')
+        rows=con.execute(f"""SELECT sa.*, owner.name AS owner_name FROM source_accounts sa
+                       LEFT JOIN users owner ON owner.id=sa.owner_user_id
+                       WHERE {clause} ORDER BY sa.active DESC,sa.label""",args).fetchall()
+        return [source_account_view(con,r) if u['role'] in ('admin','account_owner') else
+                {'id':r['id'],'label':r['label'],'platform':r['platform'],'active':r['active']} for r in rows]
+    finally:con.close()
+
+@app.post('/api/source-accounts',status_code=201)
+def add_source_account(data:SourceAccountCreate,request:Request):
+    con,u=session_request(request,csrf=True)
+    try:
+        authorize(u,{'admin'})
+        name=data.label.strip()
+        if len(name)<2 or len(name)>100:raise HTTPException(400,'Account label must be 2–100 characters.')
+        if data.owner_user_id is not None and not con.execute("SELECT 1 FROM users WHERE id=? AND role='account_owner'",(data.owner_user_id,)).fetchone():
+            raise HTTPException(400,'Select a registered account owner.')
+        try:
+            with con:
+                cur=con.execute('INSERT INTO source_accounts(label,platform,owner_user_id,created_at) VALUES(?,?,?,?)',
+                          (name,data.platform.strip(),data.owner_user_id,timestamp()))
+            return {'id':cur.lastrowid}
+        except sqlite3.IntegrityError:
+            raise HTTPException(409,'An account with this label already exists.')
+    finally:con.close()
+
+@app.patch('/api/source-accounts/{account_id}')
+def update_source_account(account_id:int,data:SourceAccountUpdate,request:Request):
+    con,u=session_request(request,csrf=True)
+    try:
+        authorize(u,{'admin'})
+        account=con.execute('SELECT * FROM source_accounts WHERE id=?',(account_id,)).fetchone()
+        if not account:raise HTTPException(404,'Source account not found.')
+        name=data.label.strip() if data.label is not None else account['label']
+        platform=data.platform.strip() if data.platform is not None else account['platform']
+        owner=data.owner_user_id if 'owner_user_id' in data.model_fields_set else account['owner_user_id']
+        if owner is not None and not con.execute("SELECT 1 FROM users WHERE id=? AND role='account_owner'",(owner,)).fetchone():
+            raise HTTPException(400,'Select a valid account owner.')
+        if not 2<=len(name)<=100:raise HTTPException(400,'Account label must be 2–100 characters.')
+        with con:
+            con.execute('UPDATE source_accounts SET label=?,platform=?,owner_user_id=?,active=? WHERE id=?',
+                        (name,platform,owner,int(data.active) if data.active is not None else account['active'],account_id))
+        return {'ok':True}
+    finally:con.close()
+
+@app.get('/api/tasks/{task_id}/quality')
+def quality_checks(task_id:int,request:Request):
+    con,u=session_request(request)
+    try:
+        fetch_task(con,task_id,u)
+        r=con.execute("""SELECT q.*,v.name reviewer_name FROM quality_reviews q
+                          JOIN users v ON v.id=q.reviewer_id WHERE task_id=? ORDER BY q.id DESC LIMIT 20""",(task_id,)).fetchall()
+        return [dict(x) for x in r]
+    finally:con.close()
+
+@app.post('/api/tasks/{task_id}/quality')
+def record_quality(task_id:int,data:QualityReviewCreate,request:Request):
+    con,u=session_request(request,csrf=True)
+    try:
+        authorize(u,{'admin','editor'})
+        task=fetch_task(con,task_id,u)
+        if data.ai_percentage is None and data.grammar_issues is None:
+            raise HTTPException(400,'Record at least one actual external review result.')
+        if data.file_id is not None and not con.execute('SELECT 1 FROM task_files WHERE id=? AND task_id=?',(data.file_id,task_id)).fetchone():
+            raise HTTPException(400,'The chosen attachment is not on this order.')
+        with con:
+            con.execute("""INSERT INTO quality_reviews(task_id,file_id,reviewer_id,ai_percentage,grammar_issues,note,checked_at)
+                           VALUES(?,?,?,?,?,?,?)""", (task_id,data.file_id,u['id'],data.ai_percentage,data.grammar_issues,data.note.strip(),timestamp()))
+            flags=[]
+            if data.ai_percentage is not None and data.ai_percentage>14:flags.append(f'ZeroGPT reported {data.ai_percentage:g}% (over the 14% review threshold)')
+            if data.grammar_issues is not None and data.grammar_issues>=1:flags.append(f'QuillBot reported {data.grammar_issues} issue(s)')
+            if flags and task['writer_id']:
+                notify(con,[task['writer_id']],f'Order {task["order_number"]}: quality review needs attention: '+ '; '.join(flags),task_id)
+        return {'ok':True,'flags':flags,'source':'Manually recorded external results; not verified by this website.'}
+    finally:con.close()
+
+@app.get('/api/settings')
+def settings(request: Request):
+    con, u = session_request(request)
+    try:
+        authorize(u, {'admin','editor','bidder'})
+        return {'usd_kes_rate': current_rate(con), 'bidder_commission_pct': 10}
+    finally: con.close()
+
+
+@app.post('/api/settings/rate')
+def set_exchange_rate(data: RateChange, request: Request):
+    con, u = session_request(request, csrf=True)
+    try:
+        authorize(u, {'admin'})
+        rate = validate_money(data.usd_kes_rate, positive=True, label='Exchange rate')
+        if rate > 10000: raise HTTPException(400, 'Exchange rate is too large.')
+        with con:
+            con.execute("UPDATE settings SET value=? WHERE name='usd_kes_rate'", (str(rate),))
+        return {'usd_kes_rate': rate, 'note': 'New orders use this rate; existing orders keep their saved rate.'}
+    finally: con.close()
+
+
+@app.get('/api/tasks')
+def tasks(request: Request):
+    con, u = session_request(request)
+    try:
+        clause, params = visible_tasks_sql(u)
+        rows = con.execute(f'''SELECT t.*, c.name AS created_by_name, w.name AS writer_name, b.name AS bidder_name, sa.label AS source_account_name, sa.platform AS source_platform
+                  FROM tasks t JOIN users c ON c.id=t.created_by LEFT JOIN users w ON w.id=t.writer_id LEFT JOIN users b ON b.id=t.bidder_id
+                          LEFT JOIN source_accounts sa ON sa.id=t.source_account_id
+                  WHERE {clause} ORDER BY t.updated_at DESC, t.id DESC''', params).fetchall()
+        return [task_dict(x, u["role"]) for x in rows]
+    finally: con.close()
+
+def check_order_number(value: str, *, required: bool = True) -> str:
+    val = value.strip()
+    if not val and not required:
+        return 'AWM-' + uuid.uuid4().hex[:10].upper()
+    if not 3 <= len(val) <= 65 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]*', val):
+        raise HTTPException(400, 'Order number must be 3–65 letters, numbers, dots, underscores, dashes, or slashes.')
+    return val
+
+
+def check_received_date(value: str, *, allow_blank: bool = False) -> str:
+    if not value.strip() and allow_blank: return date.today().isoformat()
+    try:
+        got = date.fromisoformat(value.strip())
+        if got > date.today(): raise ValueError()
+        return got.isoformat()
+    except ValueError:
+        raise HTTPException(400, 'Order received date must be today or an earlier valid date.')
+
+
+EAT = timezone(timedelta(hours=3))
+
+def parse_deadline(value: str) -> str:
+    try:
+        value = value.strip()
+        if len(value) == 10:  # Backward compatibility for date-only orders.
+            dt = datetime.combine(date.fromisoformat(value), datetime.min.time().replace(hour=23,minute=59),tzinfo=EAT)
+        else:
+            dt = datetime.fromisoformat(value)
+            if dt.tzinfo is None: dt = dt.replace(tzinfo=EAT)
+        if dt <= datetime.now(timezone.utc):raise ValueError()
+        return dt.astimezone(timezone.utc).isoformat(timespec='minutes')
+    except ValueError:
+        raise HTTPException(400,'Enter a future date and time; local times are interpreted as East Africa Time (UTC+3).')
+
+def check_preparation(title: str, service: str, instructions: str, deadline: str) -> tuple[str, str, str, str]:
+    title=title.strip()
+    instructions=instructions.strip()
+    if not 5<=len(title)<=130:raise HTTPException(400,'Task title must contain 5–130 characters.')
+    if service not in SERVICES and service != 'Writing':raise HTTPException(400,'Choose a valid service.')
+    if not 10<=len(instructions)<=8000:raise HTTPException(400,'Instructions must be 10–8,000 characters.')
+    return title,service,instructions,parse_deadline(deadline)
+
+@app.post('/api/tasks', status_code=201)
+def create_task(data: TaskCreate, request: Request):
+    con,u=session_request(request,csrf=True)
+    try:
+        authorize(u,{'bidder'})  # Server-enforced; admins/editors cannot bypass the UI.
+        if data.writer_id is not None: raise HTTPException(400,'Editors assign writers after preparing the order.')
+        if data.priority not in ('Normal','Urgent'): raise HTTPException(400,'Invalid priority.')
+        if data.unit_type not in ('Pages','Slides'): raise HTTPException(400,'Choose Pages or Slides.')
+        num=check_order_number(data.order_number)
+        received=check_received_date(data.received_date)
+        usd=validate_money(data.order_usd,positive=True,label='Order USD')
+        if data.source_account_id is None:raise HTTPException(400,'Select the account that received this order.')
+        account=con.execute('SELECT id FROM source_accounts WHERE id=? AND active=1',(data.source_account_id,)).fetchone()
+        if not account:raise HTTPException(400,'Choose an active source account.')
+        rate=current_rate(con)
+        now=timestamp()
+        try:
+            with con:
+                cur=con.execute("""INSERT INTO tasks(title,service,instructions,deadline,priority,created_by,writer_id,status,created_at,updated_at,
+                    unit_type,quantity,cpp_kes,order_usd,usd_kes_rate,bidder_id,commission_pct,order_number,received_date,prepared_at,source_account_id)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (f'Order {num} — {data.quantity} {data.unit_type.lower()}',PENDING_SERVICE,
+                     'Awaiting editor instructions and files.','',data.priority,u['id'],None,'New',now,now,
+                     data.unit_type,data.quantity,0,usd,rate,u['id'],10,num,received,None,data.source_account_id))
+                tid=cur.lastrowid
+                notify(con,managers(con),f'New order {num} recorded on a source account, ready for preparation.',tid)
+        except sqlite3.IntegrityError:
+            raise HTTPException(409,'Order number already exists. Enter a different order number.')
+        return {'id':tid,'order_number':num,'status':'New'}
+    finally:con.close()
+
+@app.post('/api/tasks/{task_id}/prepare')
+def prepare_order(task_id: int, data: PrepareOrder, request: Request):
+    con, u = session_request(request, csrf=True)
+    try:
+        authorize(u, {'admin','editor'})
+        t = fetch_task(con,task_id,u)
+        if t['status'] != 'New' or t['writer_id'] is not None:
+            raise HTTPException(409, 'Prepare instructions before a writer is assigned.')
+        title,service,instructions,deadline = check_preparation(data.title,data.service,data.instructions,data.deadline)
+        paper_type = data.paper_type.strip() or 'Other'
+        subject = data.subject.strip() or 'General'
+        citation = data.citation_format.strip() or 'Not specified'
+        work_service = data.work_service.strip() or 'Writing'
+        if any(len(x)>120 for x in (paper_type,subject,citation,work_service)):
+            raise HTTPException(400,'Keep paper type, subject, citation format, and service under 120 characters.')
+        with con:
+            con.execute('''UPDATE tasks SET title=?,service=?,instructions=?,deadline=?,prepared_at=?,updated_at=?,
+                paper_type=?,subject=?,word_count=?,citation_format=?,source_count=?,work_service=?,deadline_alert_sent_at=NULL WHERE id=?''',
+                        (title,service,instructions,deadline,timestamp(),timestamp(),
+                         paper_type,subject,data.word_count,citation,data.source_count,work_service,task_id))
+            con.execute('INSERT INTO messages(task_id,user_id,body,created_at) VALUES(?,?,?,?)',
+                        (task_id,u['id'],'Editor prepared the order instructions and deadline.',timestamp()))
+        return {'ok':True,'order_number':t['order_number'],'prepared':True}
+    finally: con.close()
+
+
+@app.post('/api/tasks/{task_id}/cancel')
+def cancel_order(task_id: int, data: CancelOrder, request: Request):
+    con,u = session_request(request,csrf=True)
+    try:
+        t=fetch_task(con,task_id,u)
+        if u['role'] not in ('admin','editor','bidder'):
+            raise HTTPException(403,'Only a bidder, editor, or administrator can cancel an order.')
+        if u['role']=='bidder' and not (t['created_by']==u['id'] and t['bidder_id']==u['id'] and t['status']=='New' and t['writer_id'] is None):
+            raise HTTPException(403, 'Bidders may cancel only their own orders before assignment. Ask an editor about assigned orders.')
+        if t['status']=='Cancelled': raise HTTPException(409, 'This order is already cancelled.')
+        if (t['writer_paid_at'] or t['bidder_paid_at']) and u['role'] != 'admin':
+            raise HTTPException(409,'A payout is already recorded; only an administrator may cancel this order. Past payments remain in the audit history.')
+        reason=data.reason.strip()
+        if not 8<=len(reason)<=1500: raise HTTPException(400,'Provide a cancellation reason of 8–1,500 characters.')
+        with con:
+            con.execute("UPDATE tasks SET status='Cancelled',cancelled_at=?,cancelled_by=?,cancel_reason=?,updated_at=? WHERE id=?",
+                        (timestamp(),u['id'],reason,timestamp(),task_id))
+            con.execute('INSERT INTO messages(task_id,user_id,body,created_at) VALUES(?,?,?,?)',
+                        (task_id,u['id'],'ORDER CANCELLED: '+reason,timestamp()))
+            notify(con,[x for x in [t['writer_id'],t['bidder_id'],t['created_by'],*managers(con)] if x!=u['id']],
+                   f'Order {t["order_number"]} cancelled by {u["name"]}.',task_id)
+        return {'ok':True,'status':'Cancelled','note':'Outstanding earnings are void. Any payments already made remain visible as historical records.'}
+    finally: con.close()
+
+@app.post('/api/tasks/{task_id}/assign')
+def assign_task(task_id: int, data: Assign, request: Request):
+    con, u = session_request(request, csrf=True)
+    try:
+        authorize(u, {'editor', 'admin'})
+        task = fetch_task(con, task_id, u)
+        if task['status'] not in ('New', 'Assigned'):
+            raise HTTPException(409, 'Only new or assigned orders can be repriced or reassigned.')
+        if not task['prepared_at'] or not task['deadline'] or task['service']==PENDING_SERVICE:
+            raise HTTPException(409, 'An editor must save instructions and a deadline before assigning a writer.')
+        writer = con.execute("SELECT * FROM users WHERE id=? AND role='writer'", (data.writer_id,)).fetchone()
+        if not writer: raise HTTPException(400, 'Select a registered writer.')
+        if data.unit_type not in ('Pages','Slides'): raise HTTPException(400, 'Select Pages or Slides.')
+        cpp = validate_money(data.cpp_kes, positive=True, label='CPP')
+        usd = float(task['order_usd'])  # Only bidder records original USD value.
+        rate = task['usd_kes_rate']  # Admin-managed rate captured when order was recorded.
+        bidder_id = data.bidder_id
+        if task['created_by'] == task['bidder_id'] and task['bidder_id'] and bidder_id != task['bidder_id']:
+            raise HTTPException(403, 'The order was recorded by this bidder; do not change its bidder attribution.')
+        if bidder_id and not con.execute("SELECT id FROM users WHERE id=? AND role='bidder'", (bidder_id,)).fetchone():
+            raise HTTPException(400, 'Select a registered bidder.')
+        with con:
+            con.execute('''UPDATE tasks SET writer_id=?,status='Assigned',updated_at=?,unit_type=?,quantity=?,cpp_kes=?,order_usd=?,usd_kes_rate=?,bidder_id=?,deadline_alert_sent_at=NULL WHERE id=?''',
+                        (data.writer_id, timestamp(), data.unit_type, data.quantity, cpp, usd, rate, bidder_id, task_id))
+            notify(con, [data.writer_id], f'{u["name"]} assigned you order {task["order_number"]}: {task["title"]} ({data.quantity} {data.unit_type.lower()}; KSh {cpp:.2f}/{data.unit_type.lower()[:-1]}).', task_id)
+            if task['writer_id'] and task['writer_id'] != data.writer_id:
+                notify(con, [task['writer_id']], f'Assignment #{task_id} was transferred to another writer.', task_id)
+            if task['created_by'] not in (u['id'], data.writer_id):
+                notify(con, [task['created_by']], f'Order #{task_id} was assigned to {writer["name"]}.', task_id)
+            if bidder_id and bidder_id not in (u['id'],task['bidder_id']):
+                notify(con, [bidder_id], f'You were credited as bidder for order #{task_id}.',task_id)
+        return {'ok': True}
+    finally: con.close()
+
+
+@app.post('/api/tasks/{task_id}/payout')
+def update_payout(task_id: int, data: PayoutChange, request: Request):
+    con, u = session_request(request, csrf=True)
+    try:
+        authorize(u, {'admin'})
+        task = fetch_task(con, task_id, u)
+        if data.recipient not in ('writer', 'bidder'):
+            raise HTTPException(400, 'Recipient must be writer or bidder.')
+        if task['status'] == 'Cancelled':
+            raise HTTPException(409, 'Cancelled orders are not payable.')
+        if not task['client_paid_at']:
+            raise HTTPException(409, 'Confirm the client has paid by marking the order Finished before recording a payout.')
+        if data.recipient=='writer' and (not task['writer_id'] or task['cpp_kes'] <= 0):
+            raise HTTPException(409, 'This order does not have a writer payout.')
+        if data.recipient=='bidder' and (not task['bidder_id'] or task['order_usd'] <= 0):
+            raise HTTPException(409, 'This order does not have a bidder payout.')
+        field = 'writer_paid_at' if data.recipient == 'writer' else 'bidder_paid_at'
+        with con:
+            con.execute(f'UPDATE tasks SET {field}=?, updated_at=? WHERE id=?',
+                        (timestamp() if data.paid else None, timestamp(), task_id))
+            who = task['writer_id'] if data.recipient=='writer' else task['bidder_id']
+            con.execute('INSERT INTO messages(task_id,user_id,body,created_at) VALUES(?,?,?,?)',
+                        (task_id,u['id'],f'PAYMENT RECORD: {data.recipient} marked {"PAID" if data.paid else "UNPAID"} by administrator.',timestamp()))
+            notify(con, [who], f'Order {task["order_number"]}: {data.recipient} payment marked {"paid" if data.paid else "unpaid"} by administrator.', task_id)
+        return {'ok':True, 'recipient':data.recipient, 'paid':data.paid}
+    finally: con.close()
+
+@app.post('/api/tasks/{task_id}/status')
+def change_status(task_id: int, data: StatusChange, request: Request):
+    con, u = session_request(request, csrf=True)
+    try:
+        task = fetch_task(con, task_id, u)
+        status = data.status
+        note = data.note.strip()
+        transitions = {
+            'Assigned': {'writer': {'In Progress'}},
+            'In Progress': {'writer': {'In Review'}},
+            'Revision Requested': {'writer': {'In Review'}},
+            'In Review': {'editor': {'Revision Requested', 'Approved'}, 'admin': {'Revision Requested', 'Approved'}},
+            'Approved': {'editor': {'Delivered'}, 'admin': {'Delivered'}},
+            'Delivered': {'editor': {'Finished'}, 'admin': {'Finished'}}
+        }
+        allowed = transitions.get(task['status'], {}).get(u['role'], set())
+        if status == 'Revision Requested' and task['writer_id'] and task['status'] not in ('New','Cancelled'):
+            if u['role'] in ('admin','editor') or (u['role'] in ('client','bidder') and task['created_by']==u['id']):
+                allowed = allowed | {'Revision Requested'}
+        if status not in allowed:
+            raise HTTPException(409, 'This status change is not permitted for your role or this stage.')
+        if u['role'] == 'writer' and task['writer_id'] != u['id']:
+            raise HTTPException(403, 'This task is not assigned to you.')
+        if status in ('In Review', 'Revision Requested') and len(note) < 8:
+            raise HTTPException(400, 'Include an update or revision note of at least 8 characters.')
+        if len(note) > 3000: raise HTTPException(400, 'Note is too long.')
+        with con:
+            now=timestamp()
+            delivered=now if status=='Delivered' else task['delivered_at']
+            # A revision after client payment may be delivered again, but the original 14-day
+            # revenue hold must not be reset and the client's payment record is never erased.
+            client_paid=now if status=='Finished' and not task['client_paid_at'] else task['client_paid_at']
+            hold_release=(datetime.now(timezone.utc)+timedelta(days=14)).isoformat(timespec='seconds') if status=='Finished' and not task['client_paid_at'] else task['hold_release_at']
+            con.execute('UPDATE tasks SET status=?,work_note=?,delivered_at=?,client_paid_at=?,hold_release_at=?,updated_at=? WHERE id=?',
+                        (status, note if status == 'In Review' else task['work_note'], delivered, client_paid, hold_release, now, task_id))
+            if note:
+                con.execute('INSERT INTO messages(task_id,user_id,body,created_at) VALUES(?,?,?,?)',
+                            (task_id, u['id'], note, timestamp()))
+            if status == 'In Review':
+                receivers = [x for x in managers(con) if x != u['id']]
+            elif status == 'Revision Requested':
+                receivers = [task['writer_id']]
+            elif status == 'In Progress':
+                receivers = [x for x in managers(con) if x != u['id']]
+            else:
+                receivers = [task['writer_id'], task['created_by']]
+            notify(con, receivers, f'Order {task["order_number"]} changed to {status} by {u["name"]}.', task_id)
+        return {'ok': True, 'status': status}
+    finally: con.close()
+
+def file_row_to_public(row: sqlite3.Row) -> dict[str, Any]:
+    return {'id': row['id'], 'task_id': row['task_id'], 'name': row['original_name'],
+            'category': row['category'], 'size_bytes': row['size_bytes'],
+            'uploaded_by': row['uploader_name'], 'created_at': row['created_at']}
+
+
+def can_read_upload(user: sqlite3.Row, row: sqlite3.Row) -> bool:
+    # Bidder attribution alone is not permission to download a writer's files.
+    return user['role'] not in ('bidder','account_owner') or (user['role']=='bidder' and row['uploader_id'] == user['id'])
+
+
+@app.get('/api/tasks/{task_id}/files')
+def list_task_files(task_id: int, request: Request):
+    con, u = session_request(request)
+    try:
+        fetch_task(con, task_id, u)
+        if u['role']=='account_owner': return []
+        rows = con.execute('''SELECT f.*, x.name AS uploader_name FROM task_files f
+                              JOIN users x ON x.id=f.uploader_id
+                              WHERE f.task_id=? ORDER BY f.id''', (task_id,)).fetchall()
+        return [file_row_to_public(f) for f in rows if can_read_upload(u, f)]
+    finally:
+        con.close()
+
+
+@app.post('/api/tasks/{task_id}/files', status_code=201)
+async def upload_task_file(task_id: int, request: Request,
+                           file: UploadFile = File(...), category: str = Form('reference')):
+    con, u = session_request(request, csrf=True)
+    stored_path = None
+    try:
+        t = fetch_task(con, task_id, u)
+        role = u['role']
+        if role in ('admin', 'editor'):
+            permitted = {'instructions', 'reference', 'feedback'}
+        elif role == 'writer' and t['writer_id'] == u['id']:
+            permitted = {'draft', 'final', 'revision'}
+        elif role in ('client', 'bidder') and t['created_by'] == u['id']:
+            permitted = {'instructions', 'reference'}
+        else:
+            permitted = set()
+        if category not in permitted:
+            raise HTTPException(403, 'You cannot upload that type of file to this task.')
+        if t['status']=='Cancelled':
+            raise HTTPException(409, 'Cancelled orders do not accept new attachments.')
+        if t['status'] in ('Approved','Delivered','Finished') and role=='writer':
+            raise HTTPException(409, 'Completed orders are read-only for writers until a revision is requested.')
+        if role == 'writer' and t['status'] not in ('Assigned','In Progress','In Review','Revision Requested'):
+            raise HTTPException(409, 'You can upload work after the task has been assigned to you.')
+        if not file.filename:
+            raise HTTPException(400, 'Choose a file to upload.')
+        original_name = Path(str(file.filename).replace('\\', '/')).name.strip()
+        if not original_name or len(original_name) > 180 or any(ord(c)<32 for c in original_name):
+            raise HTTPException(400, 'Use a filename of up to 180 characters without control characters.')
+        ext = Path(original_name).suffix.lower()
+        if ext not in ALLOWED_FILE_TYPES:
+            raise HTTPException(400, 'Unsupported file type. Use PDF, Word, PowerPoint, Excel, text, or common image files.')
+        folder = UPLOAD_FOLDER / str(task_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        stored_name = uuid.uuid4().hex + ext
+        stored_path = folder / stored_name
+        size = 0
+        try:
+            with stored_path.open('xb') as output:
+                while True:
+                    part = await file.read(1024 * 1024)
+                    if not part:
+                        break
+                    size += len(part)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise HTTPException(413, 'File exceeds 20 MB. Please upload a smaller file.')
+                    output.write(part)
+            if not size:
+                raise HTTPException(400, 'Empty files cannot be uploaded.')
+            with con:
+                cur = con.execute('''INSERT INTO task_files(task_id,uploader_id,category,original_name,stored_name,size_bytes,created_at)
+                                     VALUES(?,?,?,?,?,?,?)''',
+                                  (task_id, u['id'], category, original_name, stored_name, size, timestamp()))
+                file_id = cur.lastrowid
+                recipients = ([t['writer_id']] if role in ('admin','editor','client','bidder') else managers(con))
+                notify(con, [x for x in recipients if x and x != u['id']],
+                       f'{u["name"]} attached {original_name} to task #{task_id}.', task_id)
+            row = con.execute('''SELECT f.*, x.name AS uploader_name FROM task_files f
+                                 JOIN users x ON x.id=f.uploader_id WHERE f.id=?''', (file_id,)).fetchone()
+            return file_row_to_public(row)
+        except Exception:
+            try:
+                stored_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    finally:
+        await file.close()
+        con.close()
+
+
+@app.get('/api/tasks/{task_id}/files/{file_id}')
+def download_task_file(task_id: int, file_id: int, request: Request):
+    con, u = session_request(request)
+    try:
+        fetch_task(con, task_id, u)
+        row = con.execute('SELECT * FROM task_files WHERE id=? AND task_id=?', (file_id, task_id)).fetchone()
+        if not row or not can_read_upload(u,row):
+            raise HTTPException(404, 'Attachment not found or access denied.')
+        stored_path = UPLOAD_FOLDER / str(task_id) / row['stored_name']
+        if not stored_path.is_file():
+            raise HTTPException(404, 'File is no longer available on the server.')
+        return FileResponse(stored_path, filename=row['original_name'], media_type='application/octet-stream',
+                            headers={'X-Content-Type-Options':'nosniff', 'Cache-Control':'private, no-store'})
+    finally:
+        con.close()
+
+
+@app.get('/api/tasks/{task_id}/messages')
+def messages(task_id: int, request: Request):
+    con, u = session_request(request)
+    try:
+        fetch_task(con, task_id, u)
+        if u['role']=='account_owner': return []
+        return [dict(m) for m in con.execute('''SELECT m.id,m.body,m.created_at,u.name AS sender
+                    FROM messages m JOIN users u ON u.id=m.user_id
+                    WHERE m.task_id=? ORDER BY m.id''', (task_id,))]
+    finally: con.close()
+
+@app.post('/api/tasks/{task_id}/messages', status_code=201)
+def add_message(task_id: int, data: NewMessage, request: Request):
+    con, u = session_request(request, csrf=True)
+    try:
+        task = fetch_task(con, task_id, u)
+        if u['role']=='account_owner':raise HTTPException(403,'Account owners cannot post order messages.')
+        body = data.body.strip()
+        if not 1 <= len(body) <= 2000: raise HTTPException(400, 'Message must contain 1–2,000 characters.')
+        with con:
+            con.execute('INSERT INTO messages(task_id,user_id,body,created_at) VALUES(?,?,?,?)',
+                        (task_id, u['id'], body, timestamp()))
+            notify(con, [x for x in [task['created_by'],task['writer_id'],*managers(con)] if x != u['id']],
+                   f'New message from {u["name"]} on task #{task_id}.', task_id)
+        return {'ok': True}
+    finally: con.close()
+
+def send_deadline_warnings() -> int:
+    """Send one in-app 3-hour warning per order/deadline, even without browser polling."""
+    con=db()
+    fired=0
+    try:
+        now=datetime.now(timezone.utc)
+        rows=con.execute("""SELECT id,order_number,deadline,writer_id,status FROM tasks
+            WHERE deadline_alert_sent_at IS NULL AND writer_id IS NOT NULL
+              AND status IN ('Assigned','In Progress','In Review','Revision Requested','Approved')
+              AND deadline<>''""").fetchall()
+        with con:
+            for row in rows:
+                try: remaining=(datetime.fromisoformat(row['deadline'])-now).total_seconds()
+                except (ValueError,TypeError):continue
+                if 0 < remaining <= 10800:
+                    claimed=con.execute('UPDATE tasks SET deadline_alert_sent_at=? WHERE id=? AND deadline_alert_sent_at IS NULL',
+                                        (timestamp(),row['id'])).rowcount
+                    if claimed:
+                        users=[row['writer_id'],*managers(con)]
+                        notify(con,users,f'URGENT: Order {row["order_number"]} is due within 3 hours.',row['id'])
+                        fired+=1
+    finally:con.close()
+    return fired
+
+
+async def deadline_warning_loop():
+    while True:
+        try: await asyncio.to_thread(send_deadline_warnings)
+        except asyncio.CancelledError: raise
+        except Exception as exc: print(f'Deadline warning check failed: {exc}',flush=True)
+        await asyncio.sleep(45)
+
+
+@app.on_event('startup')
+async def start_deadline_loop():
+    app.state.deadline_loop=asyncio.create_task(deadline_warning_loop())
+
+
+@app.on_event('shutdown')
+async def stop_deadline_loop():
+    work=getattr(app.state,'deadline_loop',None)
+    if work:
+        work.cancel()
+        try: await work
+        except asyncio.CancelledError: pass
+
+
+@app.get('/api/fines')
+def list_fines(request:Request):
+    con,u=session_request(request)
+    try:
+        authorize(u,{'admin','writer','bidder'})
+        clause='1=1' if u['role']=='admin' else 'f.recipient_id=?'
+        params=[] if u['role']=='admin' else [u['id']]
+        rows=con.execute(f"""SELECT f.*,ru.name AS recipient_name,ru.role AS recipient_role,
+                    au.name AS admin_name,t.order_number AS order_number
+                    FROM fines f JOIN users ru ON ru.id=f.recipient_id
+                    JOIN users au ON au.id=f.created_by LEFT JOIN tasks t ON t.id=f.order_id
+                    WHERE {clause} ORDER BY f.id DESC""",params).fetchall()
+        return [dict(row) for row in rows]
+    finally:con.close()
+
+
+@app.post('/api/fines',status_code=201)
+def add_fine(data:FineCreate,request:Request):
+    con,u=session_request(request,csrf=True)
+    try:
+        authorize(u,{'admin'})
+        recipient=con.execute("SELECT * FROM users WHERE id=? AND role IN ('writer','bidder')",(data.recipient_id,)).fetchone()
+        if not recipient:raise HTTPException(400,'Choose a writer or bidder.')
+        amount=validate_money(data.amount_kes,positive=True,label='Fine amount')
+        reason=data.reason.strip()
+        if not 5<=len(reason)<=500: raise HTTPException(400,'Fine reason must contain 5–500 characters.')
+        if data.order_id and not con.execute('SELECT id FROM tasks WHERE id=?',(data.order_id,)).fetchone():
+            raise HTTPException(404,'Linked order not found.')
+        with con:
+            cur=con.execute('INSERT INTO fines(recipient_id,order_id,amount_kes,reason,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+                         (recipient['id'],data.order_id,amount,reason,u['id'],timestamp(),timestamp()))
+            notify(con,[recipient['id']],f'Fine recorded: KSh {amount:.2f}. Reason: {reason[:120]}',data.order_id)
+        return {'id':cur.lastrowid,'status':'Open'}
+    finally:con.close()
+
+
+@app.post('/api/fines/{fine_id}/status')
+def change_fine(fine_id:int,data:FineChange,request:Request):
+    con,u=session_request(request,csrf=True)
+    try:
+        authorize(u,{'admin'})
+        if data.status not in ('Open','Waived'):raise HTTPException(400,'Choose Open or Waived.')
+        f=con.execute('SELECT * FROM fines WHERE id=?',(fine_id,)).fetchone()
+        if not f:raise HTTPException(404,'Fine not found.')
+        with con:
+            con.execute('UPDATE fines SET status=?,updated_at=? WHERE id=?',(data.status,timestamp(),fine_id))
+            notify(con,[f['recipient_id']],f'Fine #{fine_id} is now {data.status.lower()}.',f['order_id'])
+        return {'ok':True,'status':data.status}
+    finally:con.close()
+
+
+@app.get('/api/notifications')
+def notifications(request: Request):
+    con, u = session_request(request)
+    try:
+        items = [dict(n) for n in con.execute('''SELECT id,text,task_id,created_at,read_at FROM notifications
+                            WHERE user_id=? ORDER BY id DESC LIMIT 80''', (u['id'],))]
+        return {'items': items, 'unread': sum(n['read_at'] is None for n in items)}
+    finally: con.close()
+
+@app.post('/api/notifications/{notification_id}/read')
+def read_notification(notification_id: int, request: Request):
+    con, u = session_request(request, csrf=True)
+    try:
+        with con:
+            con.execute('UPDATE notifications SET read_at=? WHERE id=? AND user_id=? AND read_at IS NULL',
+                        (timestamp(), notification_id, u['id']))
+        return {'ok': True}
+    finally: con.close()
+
+@app.post('/api/notifications/read-all')
+def read_all(request: Request):
+    con, u = session_request(request, csrf=True)
+    try:
+        with con:
+            con.execute('UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL',
+                        (timestamp(), u['id']))
+        return {'ok': True}
+    finally: con.close()
