@@ -1,0 +1,29 @@
+A WRITERS MASTER HUB - RAILWAY MAIN.PY FIX
+
+Why Railway crashed:
+Your Start Command used uvicorn main:app but the website code contains
+server.py (with app) rather than main.py.
+
+INSTALL THE FIX:
+1. Download main.py.
+2. In your PRIVATE GitHub repository a-writers-master-hub, choose Add file > Upload files.
+3. Upload main.py directly to the repository ROOT, beside server.py.
+   Do NOT put it inside assets or another subfolder.
+4. Commit changes. Railway may deploy the commit automatically.
+5. If your Railway Start Command is set to uvicorn main:app, it can now import main.py.
+   If no custom Start Command is required, the supplied Dockerfile is preferable:
+   it runs bootstrap_admin.py and then uvicorn server:app.
+6. Check Railway > Deployments > Deploy Logs. On success look for
+   'Application startup complete'.
+
+BEFORE STARTING:
+- Confirm your Railway volume is mounted at /data.
+- Confirm AWH_DB=/data/hub.sqlite and AWH_SECURE_COOKIES=1.
+- For a fresh install, provide AWH_BOOTSTRAP_NAME, AWH_BOOTSTRAP_EMAIL,
+  AWH_BOOTSTRAP_PASSWORD (12+ characters) in Railway Variables.
+- Never upload passwords, API keys, or the data directory to GitHub.
+- Remove AWH_BOOTSTRAP_* after verifying successful admin login.
+
+CAUTION: main.py is a compatibility fix for the specific 'Could not import
+module main' error. It does not replace a missing server.py, assets,
+Python requirements, Railway database volume, or other configuration.
