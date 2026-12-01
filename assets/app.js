@@ -48,7 +48,7 @@ const roleCap=()=>state.user?.role==='admin'?'Administrator':state.user?.role===
 const FILE_ACCEPT='.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.rtf,.csv,.png,.jpg,.jpeg,.odt,.odp';
 const fileSize=n=>n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?Math.ceil(n/1024)+' KB':n+' B';
 function attachmentPicker(title='Attach files (optional)'){return `<div class="field file-picker"><label>${title}</label><input class="input file-input" type="file" name="attachments" multiple accept="${FILE_ACCEPT}"/><small>PDF, Word, PowerPoint, Excel, images, and text. Max 20 MB per file. You can select multiple files.</small></div>`}
-function showCheckingBanner(text='Uploading and checking writing patterns…'){
+function showCheckingBanner(text='Uploading and analyzing whole sentences…'){
  let el=document.getElementById('built-in-scan-progress');if(!el){el=document.createElement('div');el.id='built-in-scan-progress';el.className='scan-progress-banner';el.setAttribute('role','status');el.setAttribute('aria-live','polite');document.body.appendChild(el)}el.innerHTML=`<span class="scan-spinner"></span><span>${esc(text)}<small>Private on-server review · Please keep this page open</small></span>`;
 }
 function hideCheckingBanner(){document.getElementById('built-in-scan-progress')?.remove()}
@@ -61,7 +61,7 @@ async function uploadAttachments(taskId,form,category){
  for(const file of files){if(file.size>20*1024*1024)throw new Error(`${file.name} exceeds the 20 MB limit.`)}
  const reviewWork=state.user?.role==='writer'&&['draft','final','revision'].includes(category);
  let completed=0;
- if(reviewWork)showCheckingBanner('Uploading and checking writing patterns…');
+ if(reviewWork)showCheckingBanner('Uploading and analyzing whole sentences…');
  try{
    for(const file of files){
      try{
@@ -145,32 +145,37 @@ async function openAiDetector(){
   catch(e){toast(e.message)}
 }
 function reviewPassagesHtml(report){
- if(!report)return '<p class="muted">No built-in scan result recorded for this file.</p>';
+ if(!report)return '<p class="muted">No completed local review is recorded for this file.</p>';
  const passages=report.passages||[];
- return `<div class="review-flags"><h3>Highlighted passages for review</h3><p class="muted small">Orange highlights identify repeated or formulaic wording, not proven AI-written sentences. Review them in your original document.</p>${passages.length?passages.map((x,i)=>`<div class="review-passage"><small>Finding ${i+1} · ${esc(x.reason)}</small><blockquote>${esc(x.before)} <mark class="review-highlight">${esc(x.highlight)}</mark> ${esc(x.after)}</blockquote><p>${esc(x.guidance)}</p></div>`).join(''):'<p class="muted small">No exact phrases to highlight. Check the structural findings listed below.</p>'}</div>`;
+ return `<div class="review-flags"><h3>Full sentences marked for editorial review</h3><p class="muted small">Orange highlights are whole sentences whose meaning or structure overlaps with other passages. This does not establish AI authorship.</p>${passages.length?passages.map((x,i)=>`<div class="review-passage"><small>Sentence ${esc(x.sentence_number||i+1)} · ${esc(x.reason)}</small><blockquote><mark class="review-highlight">${esc(x.highlight)}</mark></blockquote>${x.similar_sentence?`<p class="review-compare"><strong>Similar sentence:</strong> ${esc(x.similar_sentence)}</p>`:''}<p>${esc(x.guidance)}</p></div>`).join(''):'<p class="muted small">No complete sentences met the comparison threshold. See the structural indicators listed below.</p>'}</div>`;
 }
 function reviewSummaryHtml(report){
- if(!report)return '<p class="muted">Waiting for an uploaded document to check.</p>';
- if(['ERROR','UNSUPPORTED','INSUFFICIENT'].includes(report.status))return `<div class="notice"><strong>Needs manual review:</strong> ${esc(report.message||'This file cannot be checked automatically.')}</div>`;
+ if(!report)return '<p class="muted">Waiting for an uploaded document to analyze.</p>';
+ if(['ERROR','UNSUPPORTED','INSUFFICIENT'].includes(report.status))return `<div class="notice"><strong>Needs manual review:</strong> ${esc(report.message||'This document cannot be checked automatically.')}</div>`;
  const flagged=report.status==='REVIEW_SUGGESTED';
- return `<div class="review-score"><span class="${flagged?'quality-alert':'quality-ok'}">${Number(report.score)} / 100 writing-pattern points</span><strong>${flagged?'Submission held for revision / human review':'No strong pattern flags found'}</strong></div><p class="muted small">${esc(report.message||'Review complete')} This is not an AI-authorship percentage.</p>${(report.signals||[]).length?`<ul class="review-signals">${report.signals.map(x=>`<li><strong>${esc(x.title)}</strong> · ${esc(x.detail)}</li>`).join('')}</ul>`:''}${reviewPassagesHtml(report)}`;
+ const share=report.flagged_sentence_percent==null?'Unavailable':Number(report.flagged_sentence_percent).toFixed(1)+'%';
+ const alert=report.flagged_sentence_percent>5;
+ return `<div class="review-score"><span class="${flagged?'quality-alert':'quality-ok'}">${Number(report.score)} / 100 pattern points</span><strong>${flagged?'Submission held for revision / human review':alert?'Sentence alert issued · no submission hold':'No strong structural flags'}</strong></div>
+ <div class="review-score"><span class="${alert?'quality-alert':'quality-ok'}">${esc(share)} sentences flagged for review</span><strong>${report.flagged_sentence_count||0} of ${report.sentence_count||0} sentences</strong></div><p class="muted small">${alert?'Over the 5% notification threshold. ':''}This percentage measures sentences needing review, <strong>not AI-generated content</strong>. ${esc(report.message||'')}</p>
+ ${(report.signals||[]).length?`<ul class="review-signals">${report.signals.map(x=>`<li><strong>${esc(x.title)}</strong> · ${esc(x.detail)}</li>`).join('')}</ul>`:''}${reviewPassagesHtml(report)}`;
 }
 function showBuiltInReport(report, taskId, fileId, name='Uploaded document'){
  const flagged=report?.status==='REVIEW_SUGGESTED',pending=report?.status!=='NO_STRONG_FLAGS';
- showModal(`<div class="modal-top"><span class="eyebrow">A Writers Master Hub · On-server review</span><h2>${pending?'Document needs attention':'Document checked'}</h2><p>${esc(name)} · ${flagged?'Review the highlighted passages before resubmitting.':pending?'This file needs a human review.':'The automatic writing-pattern check is complete.'}</p></div><div class="notice"><strong>Built-in checker:</strong> No outside AI service is used. Patterns are not proof that writing came from AI.</div>${reviewSummaryHtml(report)}<div class="form-footer"><button type="button" class="btn secondary" data-action="close-modal">Close</button><button type="button" class="btn" data-action="ai-detector-open-order" data-id="${taskId}">Open order</button></div>`,{wide:true});
+ showModal(`<div class="modal-top"><span class="eyebrow">A Writers Master Hub · Deep document review</span><h2>${pending?'Document needs attention':'Document checked'}</h2><p>${esc(name)} · ${flagged?'Review the highlighted full sentences before resubmitting.':pending?'This file requires a human review.':'Sentence-level review completed.'}</p></div><div class="notice"><strong>Built-in checker:</strong> Compares complete sentences and similar/reworded ideas. No paid API is used. This is not proof of AI use.</div>${reviewSummaryHtml(report)}<div class="form-footer"><button type="button" class="btn secondary" data-action="close-modal">Close</button><button type="button" class="btn secondary" data-action="download-local-report-pdf" data-id="${taskId}" data-file-id="${fileId}">${ic('file')} Download PDF report</button><button type="button" class="btn" data-action="ai-detector-open-order" data-id="${taskId}">Open order</button></div>`,{wide:true});
 }
 function aiDetectorPage(){
  const q=state.aiDetectorQueue||{},rows=q.items||[];
  const hasFile=rows.filter(x=>x.file_id).length,flagged=rows.filter(x=>x.local_review?.status==='REVIEW_SUGGESTED').length;
  const checked=rows.filter(x=>x.local_review).length;
- return `<div class="welcome"><div><span class="eyebrow">Built into your website</span><h1>Automatic document checker</h1><p>Every writer's DOCX, text PDF, PPTX or TXT file is checked when uploaded. Review highlighted patterns before submitting. No external services.</p></div><button class="btn secondary" data-action="refresh-ai-detector">Refresh</button></div>
- <div class="ai-detector-summary"><div class="ai-detector-stat"><strong>${hasFile}</strong><span>Latest completed files</span></div><div class="ai-detector-stat"><strong>${checked}</strong><span>Completed / attempted checks</span></div><div class="ai-detector-stat"><strong>${flagged}</strong><span>Flagged for review</span></div></div>
- <section class="panel ai-detector-panel"><div class="panel-head"><div><h2 class="panel-title">Your built-in checker</h2><p>Supported: TXT, DOCX, text-based PDF, PPTX · Maximum 6 MB</p></div><strong class="quality-ok">Built in · Enabled</strong></div>
- <div class="notice">The website enforces a check before writer submission. ${Number(q.local_threshold||35)} or more writing-pattern points holds that file for revision or documented manual review. These are <strong>style points, not AI percentages</strong>. Short, scanned, unsupported or unreadable documents need manager review; a manager may record an exception for false positives.</div>
+ const notified=rows.filter(x=>Number(x.local_review?.flagged_sentence_percent||0)>5).length;
+ return `<div class="welcome"><div><span class="eyebrow">Built into your website</span><h1>Deep writing-pattern review</h1><p>Automatically compares complete sentences, repeated ideas and some paraphrased wording when writers upload DOCX, text PDF, PPTX, or TXT files.</p></div><button class="btn secondary" data-action="refresh-ai-detector">Refresh</button></div>
+ <div class="ai-detector-summary"><div class="ai-detector-stat"><strong>${hasFile}</strong><span>Latest completed files</span></div><div class="ai-detector-stat"><strong>${checked}</strong><span>Checked / attempted</span></div><div class="ai-detector-stat"><strong>${notified}</strong><span>Over 5% sentences flagged</span></div></div>
+ <section class="panel ai-detector-panel"><div class="panel-head"><div><h2 class="panel-title">Automatic on-server review</h2><p>TXT, DOCX, text-based PDF, PPTX · Up to 6 MB · PDF reports</p></div><strong class="quality-ok">Built in · Enabled</strong></div>
+ <div class="notice">A notification is sent to the writer and appropriate managers when <strong>more than 5% of analyzed sentences</strong> are flagged. This is NOT a percentage of AI-generated text. ${Number(q.local_threshold||35)} or more <strong>pattern points</strong> holds the file for revision or documented manager review. Unsupported or short files require human review. False positives can occur.</div>
  <div class="ai-detector-list">${rows.length?rows.map(x=>{const r=x.local_review,eligible=x.file_id&&x.local_supported;
-   return `<article class="ai-detector-entry"><div class="ai-detector-entry-top"><div><small>Order ${esc(x.order_number||String(x.task_id))} · ${esc(x.status)}</small><h3>${esc(x.title)}</h3><p>${x.writer_name?'Writer: '+esc(x.writer_name)+' · ':''}${x.file_name?esc(x.file_name):'No completed-work file yet'}</p></div><div class="ai-detector-result">${r?`<strong class="${r.status==='REVIEW_SUGGESTED'?'quality-alert':'quality-ok'}">${r.score===null?'Manual review':r.score+' / 100 points'}</strong><small>${esc(r.status.replaceAll('_',' '))}</small>`:'<span class="muted">Not yet checked</span>'}</div></div>
-  ${r?reviewSummaryHtml(r):x.file_id?'<p class="muted small">This file has no built-in review. Run check or ask a manager to review unsupported files.</p>':''}
-  <div class="ai-detector-entry-actions"><button class="btn secondary smallbtn" data-action="ai-detector-open-order" data-id="${x.task_id}">Open order</button>${eligible?`<button class="btn smallbtn" data-action="run-local-review" data-id="${x.task_id}" data-file-id="${x.file_id}">Recheck document</button>`:''}
+   return `<article class="ai-detector-entry"><div class="ai-detector-entry-top"><div><small>Order ${esc(x.order_number||String(x.task_id))} · ${esc(x.status)}</small><h3>${esc(x.title)}</h3><p>${x.writer_name?'Writer: '+esc(x.writer_name)+' · ':''}${x.file_name?esc(x.file_name):'No completed-work file yet'}</p></div><div class="ai-detector-result">${r?`<strong class="${r.status==='REVIEW_SUGGESTED'?'quality-alert':'quality-ok'}">${r.score==null?'Manual review':r.score+' / 100 points'}</strong><small>${r.flagged_sentence_percent!=null?Number(r.flagged_sentence_percent).toFixed(1)+'% of sentences flagged · ':''}${esc(r.status.replaceAll('_',' '))}</small>`:'<span class="muted">Not yet checked</span>'}</div></div>
+  ${r?reviewSummaryHtml(r):x.file_id?'<p class="muted small">The file has no built-in result yet. Run a check or request manual review.</p>':''}
+  <div class="ai-detector-entry-actions"><button class="btn secondary smallbtn" data-action="ai-detector-open-order" data-id="${x.task_id}">Open order</button>${eligible?`<button class="btn smallbtn" data-action="run-local-review" data-id="${x.task_id}" data-file-id="${x.file_id}">Recheck full document</button>`:''}${r?`<button class="btn secondary smallbtn" data-action="download-local-report-pdf" data-id="${x.task_id}" data-file-id="${x.file_id}">${ic('file')} Download PDF report</button>`:''}
   ${x.file_id&&['admin','editor','account_owner'].includes(state.user.role)?`<button class="btn secondary smallbtn" data-action="manual-local-review" data-id="${x.task_id}" data-file-id="${x.file_id}">Manager manual review</button>`:''}</div></article>`}).join(''):'<p class="muted">No accessible orders yet.</p>'}</div></section>`;
 }
 
@@ -277,8 +282,7 @@ function writerFacts(t){return [['Type of paper',t.paper_type||'Other'],['Subjec
 function pdfReportToolbar(){
  const role=state.user.role;
  const staff=state.users.filter(u=>['writer','bidder','editor','account_owner','admin'].includes(u.role));
- const month=new Date().toISOString().slice(0,7);
- return `<section class="panel report-actions"><div><h2 class="panel-title">PDF income report</h2><p class="muted small">Download a monthly statement with orders, payments and fines. Personal reports remain private.</p></div><div class="report-fields"><label>Month <input id="income-month" class="input" type="month" value="${month}" min="2020-01" max="2100-12"/></label>${role==='admin'?`<label>Account <select id="report-user" class="select"><option value="${state.user.id}">Business overview</option>${staff.filter(x=>x.id!==state.user.id).map(x=>`<option value="${x.id}">${esc(x.name)} (${esc(x.role.replace('_',' '))})</option>`).join('')}</select></label>`:''}<button class="btn" data-action="download-income-pdf">${ic('file')} Download PDF</button></div></section>`;
+ return `<section class="panel report-actions"><div><h2 class="panel-title">PDF income report</h2><p class="muted small">General statement across all dates, including relevant orders, payments, earnings and fines. Personal reports remain private.</p></div><div class="report-fields">${role==='admin'?`<label>Account <select id="report-user" class="select"><option value="${state.user.id}">Business overview</option>${staff.filter(x=>x.id!==state.user.id).map(x=>`<option value="${x.id}">${esc(x.name)} (${esc(x.role.replace('_',' '))})</option>`).join('')}</select></label>`:''}<button class="btn" data-action="download-income-pdf">${ic('file')} Download all-time PDF</button></div></section>`;
 }
 function staffIncomePanel(){
  const role=state.user.role;const rows=state.staffIncome;const gross=rows.filter(x=>!x.voided_at).reduce((sum,x)=>sum+Number(x.amount_kes||0),0),paid=rows.filter(x=>x.paid_at&&!x.voided_at).reduce((sum,x)=>sum+Number(x.amount_kes||0),0);
@@ -286,7 +290,7 @@ function staffIncomePanel(){
 }
 function personalIncomePage(){return `<div class="welcome"><div><span class="eyebrow">My earnings</span><h1>Income reports</h1><p>Personal wages are recorded by the administrator, not estimated from client revenue.</p></div></div>${pdfReportToolbar()}${staffIncomePanel()}`;}
 function staffIncomeModal(){const people=state.users.filter(x=>['editor','account_owner'].includes(x.role));if(!people.length){toast('Create an editor or account owner first.');return}showModal(`<div class="modal-top"><h2>Record editor / owner earnings</h2><p>Enter actual agreed pay. Do not enter the entire client order amount as personal wages.</p></div><form id="staff-income-form"><div class="field"><label>Person</label><select class="select" name="recipient_id">${people.map(x=>`<option value="${x.id}">${esc(x.name)} (${esc(x.role.replace('_',' '))})</option>`).join('')}</select></div><div class="field"><label>Order (optional)</label><select class="select" name="order_id"><option value="">General payment</option>${state.tasks.map(t=>`<option value="${t.id}">${esc(t.order_number)} · ${esc(t.title)}</option>`).join('')}</select></div><div class="field"><label>Amount (KSh)</label><input class="input" type="number" min="0.01" step="0.01" name="amount_kes" required/></div><div class="field"><label>Description</label><input class="input" name="description" minlength="4" maxlength="300" required placeholder="e.g. Editing fee for order 12344"/></div><div class="form-footer"><button type="button" class="btn secondary" data-action="close-modal">Cancel</button><button type="submit" class="btn">Save earnings</button></div></form>`)}
-async function downloadIncomePdf(){const month=document.getElementById('income-month')?.value||new Date().toISOString().slice(0,7);let url=`/api/reports/income.pdf?month=${encodeURIComponent(month)}`;const id=document.getElementById('report-user')?.value;if(id)url+=`&user_id=${encodeURIComponent(id)}`;const r=await fetch(url,{credentials:'same-origin'});if(!r.ok){let message='Could not generate the report.';try{const body=await r.json();message=body.detail||message}catch(e){}throw new Error(message)}const blob=await r.blob();if(blob.type!=='application/pdf')throw new Error('Unexpected report format.');const obj=URL.createObjectURL(blob),a=document.createElement('a');a.href=obj;a.download=`AWMH-income-${month}.pdf`;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(obj),30000);toast('PDF report downloaded.');}
+async function downloadIncomePdf(){let url='/api/reports/income.pdf';const id=document.getElementById('report-user')?.value;if(id)url+=`?user_id=${encodeURIComponent(id)}`;const r=await fetch(url,{credentials:'same-origin'});if(!r.ok){let message='Could not generate the report.';try{const body=await r.json();message=body.detail||message}catch(e){}throw new Error(message)}const blob=await r.blob();if(blob.type!=='application/pdf')throw new Error('Unexpected report format.');const obj=URL.createObjectURL(blob),a=document.createElement('a');a.href=obj;a.download='AWMH-income-all-time.pdf';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(obj),30000);toast('All-time PDF report downloaded.');}
 function financePage(){
  if(state.user.role==='editor')return personalIncomePage();
  const role=state.user.role,active=state.tasks.filter(x=>x.status!=='Cancelled'),sum=(data,k)=>data.reduce((a,x)=>a+Number(x[k]||0),0);
@@ -374,7 +378,7 @@ function qualityCard(rows,id){
  return `<div class="detail-section quality-section"><h3>Automatic document review</h3><p class="muted small">Built-in writing-pattern checker only · No external services · Results are not proof of AI authorship</p>
  ${!latest?'<p class="muted">No final or revision file uploaded yet. Submit a supported document to start an automatic check.</p>':
   `${override?`<div class="notice">Manual review exception recorded by ${esc(override.reviewer)}: ${esc(override.reason)}</div>`:''}${reviewSummaryHtml(r)}<div class="quality-actions">
-  ${latest&&['writer','admin','editor','account_owner'].includes(state.user.role)?`<button class="btn secondary smallbtn" data-action="open-local-report" data-id="${id}" data-file-id="${latest.id}">Show highlighted passages</button>`:''}
+  ${latest&&['writer','admin','editor','account_owner'].includes(state.user.role)?`<button class="btn secondary smallbtn" data-action="open-local-report" data-id="${id}" data-file-id="${latest.id}">Show highlighted passages</button> <button class="btn secondary smallbtn" data-action="download-local-report-pdf" data-id="${id}" data-file-id="${latest.id}">Download PDF</button>`:''}
   ${manager?`<button class="btn secondary smallbtn" data-action="manual-local-review" data-id="${id}" data-file-id="${latest.id}">Record human review exception</button>`:''}</div>`}
  <div class="quality-actions">${manager&&state.tasks.find(t=>t.id===id)?.status==='In Review'?`<button class="btn smallbtn" data-action="change-status" data-status="Approved" data-id="${id}">${ic('check')} Good work · Approve</button><button class="btn secondary smallbtn quality-revise" data-action="change-status" data-status="Revision Requested" data-id="${id}">${ic('edit')} Request revision</button>`:''}${['admin','account_owner'].includes(state.user.role)?`<button class="btn secondary smallbtn" data-action="fine-for-order" data-id="${id}">Record fine</button>`:''}</div></div>`;
 }
@@ -459,7 +463,7 @@ async function onAction(a){const action=a.dataset.action,id=Number(a.dataset.id)
  if(action==='new-source-account'&&['admin','account_owner'].includes(role)){accountModal();return}
  if(action==='edit-source-account'&&['admin','account_owner'].includes(role)){accountModal(id);return}
  if(action==='run-local-review'){
-   showCheckingBanner('Checking writing patterns in the document…');
+   showCheckingBanner('Analyzing full sentences and similar ideas…');
    try{
      const result=await api(`/tasks/${id}/local-ai-review/${a.dataset.fileId}`,{method:'POST',body:{}});
      await loadData();await openAiDetector();showBuiltInReport(result,id,Number(a.dataset.fileId));
@@ -471,6 +475,15 @@ async function onAction(a){const action=a.dataset.action,id=Number(a.dataset.id)
  if(action==='open-local-report'){
    const r=await api(`/tasks/${id}/local-ai-report/${a.dataset.fileId}`);
    showBuiltInReport(r.report,id,Number(a.dataset.fileId),(state.filesByTask[id]||[]).find(x=>x.id===Number(a.dataset.fileId))?.name||'Completed work');return;
+ }
+ if(action==='download-local-report-pdf'){
+   const taskId=Number(id),fileId=Number(a.dataset.fileId);
+   const response=await fetch(`/api/tasks/${taskId}/local-ai-report-pdf/${fileId}`,{credentials:'same-origin'});
+   if(!response.ok){let m='Unable to download this report.';try{m=(await response.json()).detail||m}catch(_){}throw new Error(m)}
+   const blob=await response.blob();if(!blob.type.includes('pdf'))throw new Error('Server did not return a PDF.');
+   const obj=URL.createObjectURL(blob), link=document.createElement('a');link.href=obj;link.download=`AWMH-order-${taskId}-file-${fileId}-review.pdf`;
+   document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(obj),30000);
+   toast('Detailed PDF review report downloaded.');return;
  }
  if(action==='manual-local-review'&&['admin','editor','account_owner'].includes(role)){
    manualReviewModal(id,Number(a.dataset.fileId));return;

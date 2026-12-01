@@ -1388,20 +1388,35 @@ def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, not
     if not path.is_file():
         raise ValueError('The uploaded document is unavailable in storage.')
     result = analyze_file(path)
+    previous = con.execute('''SELECT report_json FROM local_ai_reviews
+        WHERE task_id=? AND file_id=? ORDER BY id DESC LIMIT 1''',
+        (task_id, file_row['id'])).fetchone()
+    old_flagged = False
+    if previous:
+        try:
+            old_flagged = float(json.loads(previous['report_json']).get('flagged_sentence_percent') or 0) > 5
+        except (ValueError, TypeError, KeyError):
+            pass
     with con:
         con.execute("""INSERT INTO local_ai_reviews
             (task_id,file_id,reviewed_by,checked_at,file_sha256,score,status,report_json)
             VALUES(?,?,?,?,?,?,?,?)""",
             (task_id,file_row['id'],reviewer_id,timestamp(),result['sha256'],
              result.get('score'),result['status'],json.dumps(result,ensure_ascii=False)))
-        if notify_team and result['status'] == 'REVIEW_SUGGESTED':
+        # The threshold below applies to the share of sentences FLAGGED FOR
+        # REVIEW; it is not a measured proportion of AI-authored content.
+        fraction = result.get('flagged_sentence_percent')
+        if notify_team and fraction is not None and fraction > 5 and not old_flagged:
             task = con.execute('SELECT order_number,source_account_id,writer_id FROM tasks WHERE id=?',(task_id,)).fetchone()
             recipients = managers(con)
             own = owner_user_for_source(con,task['source_account_id'])
             if own: recipients.append(own)
-            notify(con,[r for r in set(recipients) if r != reviewer_id],
-                f'Order {task["order_number"]}: built-in writing-pattern checker suggests manual review. '
-                'This is not proof of AI authorship.',task_id)
+            if task['writer_id']: recipients.append(task['writer_id'])
+            notify(con, list(set(recipients)),
+                f'Order {task["order_number"]}: automatic document review flagged {fraction:.1f}% '
+                'of sentences for writing-pattern review (above the 5% alert threshold). '
+                'Open AI Detector for whole-sentence highlights and the PDF report. '
+                'This is NOT an AI-authorship percentage.',task_id)
     return result
 
 
@@ -1436,6 +1451,105 @@ def get_local_report(task_id: int, file_id: int, request: Request):
                 'override':dict(override) if override else None}
     finally:
         con.close()
+
+
+
+
+def _local_pdf(report: dict, order_id: int, file_id: int, checked_at: str | None) -> bytes:
+    """Downloadable document-quality review; always state methodological limits."""
+    from reportlab.lib.utils import simpleSplit
+    from reportlab.pdfbase.ttfonts import TTFont
+    # Use built-in ReportLab fonts: no external assets or network dependency.
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.enums import TA_LEFT
+    output=BytesIO()
+    pdf=SimpleDocTemplate(output,pagesize=A4,leftMargin=48,rightMargin=48,
+                          topMargin=52,bottomMargin=50,title='A Writers Master Hub - Document Pattern Review')
+    body=ParagraphStyle('BodyReview',fontName='Helvetica',fontSize=9.3,leading=14,
+                        textColor=colors.HexColor('#323B47'),spaceAfter=8)
+    small=ParagraphStyle('SmallReview',parent=body,fontSize=8.2,leading=12)
+    title=ParagraphStyle('TitleReview',parent=body,fontName='Helvetica-Bold',fontSize=18,leading=23,
+                         textColor=colors.HexColor('#D75B16'),spaceAfter=16)
+    head=ParagraphStyle('HeadReview',parent=body,fontName='Helvetica-Bold',fontSize=11.4,
+                        leading=16,spaceBefore=13,spaceAfter=6)
+    quote=ParagraphStyle('QuoteReview',parent=body,leftIndent=11,rightIndent=8,
+                         borderColor=colors.HexColor('#ECA26D'),borderPadding=8,
+                         borderWidth=.8,backColor=colors.HexColor('#FFF3E9'))
+    story=[Paragraph('A Writers Master Hub | Document Review',title),
+           Paragraph(f'<b>Order ID:</b> {order_id} &nbsp;&nbsp; <b>File ID:</b> {file_id}',body),
+           Paragraph(f'<b>Checked:</b> {html_escape(str(checked_at or "Not checked"))}',body),
+           Paragraph('This report identifies repeated or formulaic writing patterns, including possible reworded sentences. '
+                     'It does NOT determine AI authorship or provide a validated AI-generated percentage.',body),
+           Spacer(1,7), Paragraph('Analysis summary',head)]
+    if not report:
+        story.append(Paragraph('No completed review is recorded for this file.',body))
+    else:
+        n=report.get('sentence_count',0)
+        share=report.get('flagged_sentence_percent')
+        share_text='Not available' if share is None else f'{float(share):.1f}% of sentences'
+        status=str(report.get('status','UNKNOWN')).replace('_',' ').title()
+        if report.get('status')=='NO_STRONG_FLAGS' and float(report.get('flagged_sentence_percent') or 0)>5:
+            status='Sentence alert: human review recommended; no submission hold'
+        entries=[('Status',status),('Writing-pattern points',f'{report.get("score") if report.get("score") is not None else "Not scored"} / 100'),
+                 ('Word count',str(report.get('word_count',0))),('Sentences analyzed',str(n)),
+                 ('Sentences flagged for review',f'{report.get("flagged_sentence_count",0)} / {n} ({share_text})'),
+                 ('Notification rule','Above 5% flagged sentences (NOT AI-written percentage)'),
+                 ('Method',str(report.get('method','local-writing-patterns')))]
+        tbl=Table([[Paragraph('<b>'+html_escape(k)+'</b>',small),Paragraph(html_escape(v),small)] for k,v in entries],
+                  colWidths=[164,320],hAlign='LEFT')
+        tbl.setStyle(TableStyle([('VALIGN',(0,0),(-1,-1),'TOP'),
+                                 ('LINEBELOW',(0,0),(-1,-2),.3,colors.HexColor('#E6E8EA')),
+                                 ('BACKGROUND',(0,0),(0,-1),colors.HexColor('#F6F7F9')),
+                                 ('LEFTPADDING',(0,0),(-1,-1),10),('RIGHTPADDING',(0,0),(-1,-1),8),
+                                 ('TOPPADDING',(0,0),(-1,-1),6),('BOTTOMPADDING',(0,0),(-1,-1),6)]))
+        story.extend([tbl,Spacer(1,8),Paragraph('Methods and indicators',head)])
+        for item in report.get('signals',[])[:20]:
+            story.append(Paragraph('<b>'+html_escape(item.get('title','Finding'))+'</b> - '+
+                    html_escape(item.get('detail','')),body))
+        if not report.get('signals'):
+            story.append(Paragraph('No strong recurring writing-pattern findings in the readable text.',body))
+        story.append(Paragraph('Full-sentence passages to review',head))
+        passages=report.get('passages',[])[:32]
+        if not passages:
+            story.append(Paragraph('No specific whole-sentence excerpts were flagged.',body))
+        for idx,x in enumerate(passages,1):
+            story.append(Paragraph(f'<b>{idx}. Sentence {int(x.get("sentence_number") or idx)}: '
+                                   +html_escape(x.get('reason','Pattern'))+'</b>',body))
+            story.append(Paragraph(html_escape(x.get('highlight','')),quote))
+            if x.get('similar_sentence'):
+                story.append(Paragraph('<b>Compared sentence:</b> '+html_escape(x['similar_sentence']),small))
+            story.append(Paragraph('<b>Suggested review:</b> '+html_escape(x.get('guidance','')),small))
+    story.extend([Spacer(1,12),Paragraph('Interpretation and limitations',head),
+                  Paragraph('The 5% notification threshold measures the fraction of complete sentences flagged for '
+                            'editorial review—not the amount of AI-generated text. Patterns can arise in original '
+                            'human writing, academic templates, editing, or ordinary paraphrasing. A writing sample '
+                            'that passes this check is not certified human-written. This method does not compare '
+                            'against the internet or identify plagiarism. Reviewers must read the source document '
+                            'and give the writer an opportunity to respond.',body)])
+    def footer(canvas,document):
+        canvas.saveState()
+        canvas.setFont('Helvetica',8)
+        canvas.setFillColor(colors.HexColor('#77818C'))
+        canvas.drawString(48,28,'A Writers Master Hub  |  Internal quality-review document')
+        canvas.drawRightString(A4[0]-48,28,f'Page {document.page}')
+        canvas.restoreState()
+    pdf.build(story,onFirstPage=footer,onLaterPages=footer)
+    return output.getvalue()
+
+
+@app.get('/api/tasks/{task_id}/local-ai-report-pdf/{file_id}')
+def download_local_report_pdf(task_id:int,file_id:int,request:Request):
+    # Reuse precisely the same permissions and file visibility checks as the
+    # JSON report endpoint, including task owner scoping and deleted-file checks.
+    item=get_local_report(task_id,file_id,request)
+    if item['report'] is None:
+        raise HTTPException(404,'No writing-pattern report exists for this file.')
+    content=_local_pdf(item['report'],task_id,file_id,item['checked_at'])
+    return Response(content=content,media_type='application/pdf',headers={
+        'Content-Disposition':f'attachment; filename="AWMH-order-{task_id}-file-{file_id}-review.pdf"',
+        'Cache-Control':'private, no-store',
+        'X-Content-Type-Options':'nosniff',
+    })
 
 
 @app.post('/api/tasks/{task_id}/local-ai-override/{file_id}')
@@ -1491,11 +1605,7 @@ def review_file_locally(task_id: int, file_id: int, request: Request):
 
 @app.get('/api/ai-detector/queue')
 def ai_detector_queue(request: Request):
-    """Show only the current user's permitted orders and latest uploaded work.
-
-    The endpoint does NOT perform a detection: scores come exclusively from a
-    real provider result or an explicitly identified manual external review.
-    """
+    """Show only authorized orders and their latest local writing-pattern results."""
     con, u = session_request(request)
     try:
         authorize(u, {'admin', 'editor', 'account_owner', 'writer'})
@@ -1545,7 +1655,7 @@ def ai_detector_queue(request: Request):
                 'strict_gate': True, 'review_threshold': None,
                 'local_threshold': LOCAL_REVIEW_THRESHOLD,
                 'local_available': True,
-                'note': 'Local pattern scores (0–100 points) are not AI-generated percentages and are never proof of authorship.'}
+                'note': 'Flagged-sentence percentages are the fraction needing editorial attention, never AI-generated percentages.'}
     finally:
         con.close()
 
@@ -2404,7 +2514,7 @@ def _statement_story(report_user, month, rows, summary, extra_rows=None, fines=N
     story=[Paragraph('A WRITERS MASTER HUB',title_style),
            Paragraph('INCOME &amp; ACTIVITY STATEMENT',ParagraphStyle('ReportTitle',parent=styles['Heading2'],fontSize=11,textColor=orange,spaceAfter=10)),
            Paragraph(f'<b>Account:</b> {_pdf_p(report_user["name"])} &nbsp; <b>Role:</b> {_pdf_p(report_user["role"].replace("_"," ").title())}',small),
-           Paragraph(f'<b>Statement:</b> AWMH-ST-{month.replace("-","")}-{report_user["id"]} &nbsp; <b>Month:</b> {_pdf_p(month)}',small),
+           Paragraph(f'<b>Statement:</b> AWMH-ST-{("ALL" if month == "All time" else month.replace("-",""))}-{report_user["id"]} &nbsp; <b>Period:</b> {_pdf_p(month)}',small),
            Paragraph(f'<b>Generated:</b> {datetime.now(timezone.utc).strftime("%d %b %Y %H:%M UTC")}',small),
            Paragraph('<b>Record:</b> Financial activity statement, not a tax invoice or proof of funds transferred.',note)]
     # Summary table remains meaningful even for no orders.
@@ -2419,7 +2529,7 @@ def _statement_story(report_user, month, rows, summary, extra_rows=None, fines=N
     for r in rows:
         table_rows.append([Paragraph(_pdf_p(str(v)),tiny) for v in r])
     if len(table_rows)==1:
-        table_rows.append([Paragraph('No matching orders this month.',small),'','','',''])
+        table_rows.append([Paragraph('No matching orders for the selected period.',small),'','','',''])
     t=Table(table_rows,colWidths=[35*mm,25*mm,52*mm,34*mm,28*mm],repeatRows=1,hAlign='LEFT')
     t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),navy),('VALIGN',(0,0),(-1,-1),'TOP'),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F8FAFC')]),('LINEBELOW',(0,1),(-1,-1),0.25,colors.HexColor('#E2E8F0')),('LEFTPADDING',(0,0),(-1,-1),5),('RIGHTPADDING',(0,0),(-1,-1),4),('TOPPADDING',(0,0),(-1,-1),5),('BOTTOMPADDING',(0,0),(-1,-1),5)]))
     story.extend([t,Spacer(1,10)])
@@ -2437,14 +2547,20 @@ def _statement_story(report_user, month, rows, summary, extra_rows=None, fines=N
     return story
 
 
-def _make_income_pdf(con, subject, month):
-    start, next_month = _month_bounds(month)
+def _make_income_pdf(con, subject, month: str | None = None):
+    # With no month selected, report all existing records. Explicit YYYY-MM
+    # requests remain supported for older bookmarks and API consumers.
+    all_time = month is None
+    if not all_time:
+        start, next_month = _month_bounds(month)
     role=subject['role']
     query='''SELECT t.*,a.label AS source_account_name FROM tasks t
-       LEFT JOIN source_accounts a ON a.id=t.source_account_id
-       WHERE COALESCE(NULLIF(t.received_date,''),substr(t.created_at,1,10)) >= ?
-         AND COALESCE(NULLIF(t.received_date,''),substr(t.created_at,1,10)) < ?'''
-    params=[start,next_month]
+       LEFT JOIN source_accounts a ON a.id=t.source_account_id WHERE 1=1'''
+    params=[]
+    if not all_time:
+        query += ''' AND COALESCE(NULLIF(t.received_date,''),substr(t.created_at,1,10)) >= ?
+                     AND COALESCE(NULLIF(t.received_date,''),substr(t.created_at,1,10)) < ?'''
+        params.extend([start,next_month])
     if role=='writer':
         query += ' AND t.writer_id=?';params.append(subject['id'])
     elif role=='bidder':
@@ -2482,10 +2598,16 @@ def _make_income_pdf(con, subject, month):
         ledger.append([t['order_number'] or f'#{t["id"]}',t['received_date'] or _pdf_date(t['created_at']),status_label,_pdf_money(amount), payment_label])
     extras=[];extra_total=Decimal(0);extra_paid=Decimal(0)
     if role in ('editor','account_owner','admin'):
-        where='s.recipient_id=? AND ' if role!='admin' else ''
-        args=[subject['id'],start,next_month] if role!='admin' else [start,next_month]
+        clauses=[]
+        args=[]
+        if role!='admin':
+            clauses.append('s.recipient_id=?');args.append(subject['id'])
+        if not all_time:
+            clauses.extend(['s.created_at >= ?','s.created_at < ?'])
+            args.extend([start,next_month])
+        where=(' WHERE '+' AND '.join(clauses)) if clauses else ''
         income=con.execute(f'''SELECT s.*,t.order_number FROM staff_income s LEFT JOIN tasks t ON t.id=s.order_id
-          WHERE {where} s.created_at >= ? AND s.created_at < ? ORDER BY s.id''',args).fetchall()
+          {where} ORDER BY s.id''',args).fetchall()
         for x in income:
             if x['voided_at']:
                 extras.append([_pdf_date(x['created_at']),
@@ -2497,10 +2619,13 @@ def _make_income_pdf(con, subject, month):
             extras.append([_pdf_date(x['created_at']), (f'{x["order_number"]}: ' if x['order_number'] else '')+x['description'],_pdf_money(x['amount_kes']) + (' / Paid' if x['paid_at'] else ' / Unpaid')])
     fine_rows=[];open_fines=Decimal(0)
     if role in ('writer','bidder'):
-        fine_rows=con.execute('SELECT amount_kes,reason,status,created_at FROM fines WHERE recipient_id=? AND created_at>=? AND created_at<? ORDER BY id',(subject['id'],start,next_month)).fetchall()
+        if all_time:
+            fine_rows=con.execute('SELECT amount_kes,reason,status,created_at FROM fines WHERE recipient_id=? ORDER BY id',(subject['id'],)).fetchall()
+        else:
+            fine_rows=con.execute('SELECT amount_kes,reason,status,created_at FROM fines WHERE recipient_id=? AND created_at>=? AND created_at<? ORDER BY id',(subject['id'],start,next_month)).fetchall()
         open_fines=sum((money(f['amount_kes']) for f in fine_rows if f['status']=='Open'),Decimal(0))
     if role in ('writer','bidder'):
-        summary=[('Order earnings / commission',gross),('Client-confirmed earnings',confirmed),('On hold (14-day period)',held),('Available after hold',available),('Awaiting client payment',pending),('Marked paid on these orders',recorded_paid),('Open fines recorded this month',open_fines)]
+        summary=[('Order earnings / commission',gross),('Client-confirmed earnings',confirmed),('On hold (14-day period)',held),('Available after hold',available),('Awaiting client payment',pending),('Marked paid on these orders',recorded_paid),('Open fines (all dates)' if all_time else 'Open fines recorded this month',open_fines)]
     elif role=='account_owner':
         summary=[('Estimated account margin',gross),('Margin on client-paid orders',confirmed),('On-hold account margin',held),('Available account margin',available),('Margin awaiting client payment',pending),('Personal earnings recorded by admin',extra_total),('Personal earnings marked paid',extra_paid)]
     elif role=='editor':
@@ -2511,9 +2636,10 @@ def _make_income_pdf(con, subject, month):
         # Additional interpretation prevents business revenue being presented as personal salary.
         explanation=('Account margin represents business revenue less writer and bidder amounts, not personal wages.' if role=='account_owner' else 'This is an organization-wide report.')
         extras.insert(0,['Note',explanation,''])
+    period='All time' if all_time else month
     buffer=BytesIO()
-    doc=SimpleDocTemplate(buffer,pagesize=A4,rightMargin=18*mm,leftMargin=18*mm,topMargin=18*mm,bottomMargin=18*mm,title=f'A Writers Master Hub - {month} - {subject["name"]}',author='A Writers Master Hub')
-    doc.build(_statement_story(subject,month,ledger,summary,extras,fine_rows))
+    doc=SimpleDocTemplate(buffer,pagesize=A4,rightMargin=18*mm,leftMargin=18*mm,topMargin=18*mm,bottomMargin=18*mm,title=f'A Writers Master Hub - {period} - {subject["name"]}',author='A Writers Master Hub')
+    doc.build(_statement_story(subject,period,ledger,summary,extras,fine_rows))
     return buffer.getvalue()
 
 
@@ -2529,9 +2655,12 @@ def income_pdf(request: Request, month: str | None = None, user_id: int | None =
         if not subject: raise HTTPException(404,'Account not found.')
         if subject['role'] not in {'admin','editor','writer','bidder','account_owner'}:
             raise HTTPException(403,'Financial statements are not available for that role.')
-        month=month or datetime.now(timezone(timedelta(hours=3))).strftime('%Y-%m')
+        # An omitted month now means an all-time statement, not the current month.
+        month=(month or '').strip() or None
+        if month is not None and month.lower() in ('all','all-time'):
+            month=None
         pdf=_make_income_pdf(con,subject,month)
-        name=f'AWMH-income-{target_id}-{month}.pdf'
+        name=f'AWMH-income-{target_id}-{month or "all-time"}.pdf'
         return Response(content=pdf, media_type='application/pdf',headers={
             'Content-Disposition': f'attachment; filename="{name}"',
             'Cache-Control': 'private, no-store, max-age=0',
