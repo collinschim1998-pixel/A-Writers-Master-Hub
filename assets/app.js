@@ -124,15 +124,36 @@ async function openAiDetector(){
 }
 function aiDetectorPage(){
  const q=state.aiDetectorQueue||{}, rows=q.items||[],connected=!!q.provider_connected,threshold=Number(q.review_threshold??10);
- const countPending=rows.filter(x=>x.file_id&&x.ai_percentage===null).length;
- const countFlagged=rows.filter(x=>x.review_required).length;
- const scanStatus=x=>x.ai_percentage!==null?`<strong class="${x.review_required?'quality-alert':'quality-ok'}">${Number(x.ai_percentage).toFixed(1)}% · ${x.review_required?'Review required':'Below threshold'}</strong><small>${x.source==='provider'?'Provider result':'Manually recorded external result'}</small>`:x.scan_status==='PENDING'?'<strong>Scan processing · Check result</strong>':x.scan_status==='FAILED'?'<strong class="quality-alert">Scan unsuccessful · Try again</strong>':'<span class="muted">Not scanned</span>';
- return `<div class="welcome"><div><span class="eyebrow">Document quality screening</span><h1>AI Detector</h1><p>Run a connected provider check on a writer's latest completed document. Scores are estimates, not proof of authorship.</p></div><button class="btn secondary" data-action="refresh-ai-detector">Refresh results</button></div>
- <div class="ai-detector-summary"><div class="ai-detector-stat"><strong>${rows.filter(x=>x.file_id).length}</strong><span>Uploaded work files</span></div><div class="ai-detector-stat"><strong>${countPending}</strong><span>Awaiting a recorded score</span></div><div class="ai-detector-stat"><strong>${countFlagged}</strong><span>Above ${threshold}% review threshold</span></div></div>
- <section class="panel ai-detector-panel"><div class="panel-head"><div><h2 class="panel-title">Detection connection</h2><p>${connected?'Grammarly AI Detection API is configured. A real result is available only after a successful scan.':'An AI detection provider is not connected. Scores will NOT be generated automatically.'}</p></div><span class="${connected?'quality-ok':'quality-alert'}">${connected?'Configured':'Not connected'}</span></div>
- <div class="notice">${q.strict_gate?'Strict review gate is enabled; an unscored latest file cannot be submitted for review.':'Strict review gate is off; real scores above 10% still flag the file.'} Only .doc, .docx, .odt, .txt and .rtf up to 4 MB are supported by this provider. Human review is required for flagged work; never apply an automatic fine.</div>
- ${connected?'':'<p class="muted small">An administrator must obtain authorized Grammarly API access and configure AWH_GRAMMARLY_AI_TOKEN in Railway Variables. Do not enter your Grammarly password or private document URL.</p>'}
- <div class="ai-detector-list">${rows.length?rows.map(x=>`<article class="ai-detector-entry"><div class="ai-detector-entry-top"><div><small>Order ${esc(x.order_number||String(x.task_id))} · ${esc(x.status)}</small><h3>${esc(x.title)}</h3><p>${x.writer_name?'Writer: '+esc(x.writer_name)+' · ':''}${x.file_name?esc(x.file_name)+' · '+fileSize(x.file_size):'No completed-work document uploaded yet'}</p></div><div class="ai-detector-result">${x.file_id?scanStatus(x):'<span class="muted">Upload required</span>'}</div></div><div class="ai-detector-entry-actions"><button class="btn secondary smallbtn" data-action="ai-detector-open-order" data-id="${x.task_id}">Open order</button>${connected&&x.file_id&&x.supported?`<button class="btn secondary smallbtn" data-action="run-ai-scan" data-id="${x.task_id}" data-file-id="${x.file_id}">${x.scan_status==='FAILED'?'Retry AI check':'Run AI check'}</button><button class="btn secondary smallbtn" data-action="check-ai-result" data-id="${x.task_id}" data-file-id="${x.file_id}">Check result</button>`:''}${x.file_id&&!x.supported?'<small class="muted">For scanning, upload the work as a supported document up to 4 MB.</small>':''}</div></article>`).join(''):'<p class="muted">No accessible orders are available yet.</p>'}</div></section>`;
+ const hasFile=rows.filter(x=>x.file_id).length;
+ const flagged=rows.filter(x=>x.local_review?.status==='REVIEW_SUGGESTED').length;
+ const checked=rows.filter(x=>x.local_review?.score!==null&&x.local_review?.score!==undefined).length;
+ const localStatus=x=>{
+   const result=x.local_review;
+   if(!x.file_id)return '<span class="muted">No completed-work file yet</span>';
+   if(!result)return `<span class="muted">Not checked</span>`;
+   if(result.status==='INSUFFICIENT')return '<strong>Not enough readable text</strong><small>Needs at least 180 words and 7 sentences</small>';
+   if(result.status==='ERROR')return `<strong class="quality-alert">Could not analyze</strong>`;
+   const warn=result.status==='REVIEW_SUGGESTED';
+   return `<strong class="${warn?'quality-alert':'quality-ok'}">${Number(result.score)} / 100 points</strong><small>${warn?'Writing-pattern review suggested':'No strong pattern flags'} · Not AI %</small>`;
+ };
+ const signalsHtml=x=>{
+   const r=x.local_review;
+   if(!r)return '';
+   if(r.status==='INSUFFICIENT')return `<div class="notice small">${esc(r.message)}</div>`;
+   if(r.status==='ERROR')return `<div class="notice small">${esc(r.message||'Unable to analyze this file.')}</div>`;
+   return `<div class="local-scan-breakdown"><div class="local-scan-heading">${esc(r.message||'Style review complete')} <span>Checked ${Number(r.word_count)} words</span></div>${(r.signals||[]).length?`<ul>${r.signals.map(y=>`<li><strong>${esc(y.title)} (+${Number(y.points)} points)</strong><span>${esc(y.detail)}</span>${y.excerpt?`<small>${esc(y.excerpt)}</small>`:''}</li>`).join('')}</ul>`:'<p>No listed patterns crossed the review triggers. This does not verify authorship.</p>'}</div>`;
+ };
+ return `<div class="welcome"><div><span class="eyebrow">Private, on-server document screening</span><h1>Built-in AI Pattern Checker</h1><p>Review a writer's uploaded document without sending it to Grammarly or other external services. This checks writing patterns only, not proven AI authorship.</p></div><button class="btn secondary" data-action="refresh-ai-detector">Refresh results</button></div>
+ <div class="ai-detector-summary"><div class="ai-detector-stat"><strong>${hasFile}</strong><span>Latest work files</span></div><div class="ai-detector-stat"><strong>${checked}</strong><span>Built-in reviews completed</span></div><div class="ai-detector-stat"><strong>${flagged}</strong><span>Suggested human reviews</span></div></div>
+ <section class="panel ai-detector-panel"><div class="panel-head"><div><h2 class="panel-title">Your own built-in checker</h2><p>Runs on A Writers Master Hub, free of third-party scanning keys.</p></div><span class="quality-ok">Built in · Ready</span></div>
+ <div class="notice">Results are <strong>writing-pattern points out of 100</strong>, not the percentage of AI-written text. ${Number(q.local_threshold||35)} points suggests manual review. A score of zero does not establish human writing. Do not fine, reject, or accuse a writer solely because of this score. TXT, DOCX, text-based PDF and PPTX are supported up to 6 MB. Scanned/image-only PDFs cannot be read without OCR.</div>
+ ${connected?`<p class="muted small">Your optional external provider is also configured. Its ${threshold}% threshold is separate and cannot be compared with built-in pattern points.</p>`:''}
+ <div class="ai-detector-list">${rows.length?rows.map(x=>`<article class="ai-detector-entry"><div class="ai-detector-entry-top"><div><small>Order ${esc(x.order_number||String(x.task_id))} · ${esc(x.status)}</small><h3>${esc(x.title)}</h3><p>${x.writer_name?'Writer: '+esc(x.writer_name)+' · ':''}${x.file_name?esc(x.file_name)+' · '+fileSize(x.file_size):'No completed-work document uploaded yet'}</p></div><div class="ai-detector-result">${localStatus(x)}</div></div>
+ ${signalsHtml(x)}
+ <div class="ai-detector-entry-actions"><button class="btn secondary smallbtn" data-action="ai-detector-open-order" data-id="${x.task_id}">Open order</button>
+ ${x.file_id&&x.local_supported?`<button class="btn smallbtn" data-action="run-local-review" data-id="${x.task_id}" data-file-id="${x.file_id}">${x.local_review?'Recheck with built-in checker':'Run built-in check'}</button>`:''}
+ ${x.file_id&&!x.local_supported?'<small class="muted">For built-in screening, upload TXT, DOCX, text-based PDF or PPTX up to 6 MB.</small>':''}
+ ${connected&&x.file_id&&x.supported?`<button class="btn secondary smallbtn" data-action="run-ai-scan" data-id="${x.task_id}" data-file-id="${x.file_id}">Optional external check</button><button class="btn secondary smallbtn" data-action="check-ai-result" data-id="${x.task_id}" data-file-id="${x.file_id}">External result</button>`:''}</div></article>`).join(''):'<p class="muted">No accessible orders available yet.</p>'}</div></section>`;
 }
 async function openAnnouncements(){state.announcements=await api('/announcements');state.view='announcements';clearNotifications();render()}
 function navItems(){
@@ -403,6 +424,11 @@ async function onAction(a){const action=a.dataset.action,id=Number(a.dataset.id)
  if(action==='fine-status'&&['admin','account_owner'].includes(role)){if(!window.confirm('Change fine status?'))return;await api(`/fines/${id}/status`,{method:'POST',body:{status:a.dataset.status}});await loadData();render();toast('Fine status updated.');return}
  if(action==='new-source-account'&&['admin','account_owner'].includes(role)){accountModal();return}
  if(action==='edit-source-account'&&['admin','account_owner'].includes(role)){accountModal(id);return}
+ if(action==='run-local-review'){
+   const result=await api(`/tasks/${id}/local-ai-review/${a.dataset.fileId}`,{method:'POST',body:{}});
+   toast(result.status==='REVIEW_SUGGESTED'?'Writing patterns flagged for human review.':result.status==='INSUFFICIENT'?'Not enough readable text for built-in review.':'Built-in review completed.');
+   if(state.view==='ai-detector')await openAiDetector();else await taskDetail(Number(id));return;
+ }
  if(action==='ai-detector-open-order'){await taskDetail(Number(id));return}
  if(action==='refresh-ai-detector'){await openAiDetector();return}
  if(action==='run-ai-scan'){

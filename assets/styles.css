@@ -227,3 +227,13 @@
 .ai-detector-result small{color:#64748b}
 .ai-detector-entry-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px}
 @media (max-width:650px){.ai-detector-summary{grid-template-columns:1fr}.ai-detector-entry-top{flex-direction:column}.ai-detector-result{align-items:flex-start;text-align:left;min-width:0}}
+
+/* Built-in writing-pattern checker: source explanations are intentionally visible. */
+.local-scan-breakdown{width:100%;background:var(--surface-alt,#f8fafc);border:1px solid rgba(100,116,139,.18);border-radius:12px;padding:12px 15px;margin:10px 0;color:inherit}
+.local-scan-heading{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap;font-weight:700;font-size:13px}
+.local-scan-heading span{font-size:12px;font-weight:500;opacity:.65}
+.local-scan-breakdown ul{margin:8px 0 0;padding-left:18px}
+.local-scan-breakdown li{margin-bottom:8px;font-size:12px}
+.local-scan-breakdown li span{display:block;font-weight:400;margin-top:2px;opacity:.85}
+.local-scan-breakdown li small{display:block;margin-top:3px;overflow-wrap:anywhere;opacity:.7}
+.local-scan-breakdown p{font-size:12px;margin-top:7px;opacity:.75}
