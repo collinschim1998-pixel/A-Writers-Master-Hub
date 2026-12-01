@@ -1392,9 +1392,12 @@ def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, not
         WHERE task_id=? AND file_id=? ORDER BY id DESC LIMIT 1''',
         (task_id, file_row['id'])).fetchone()
     old_flagged = False
+    old_known_benchmark = False
     if previous:
         try:
-            old_flagged = float(json.loads(previous['report_json']).get('flagged_sentence_percent') or 0) > 5
+            previous_report = json.loads(previous['report_json'])
+            old_flagged = float(previous_report.get('flagged_sentence_percent') or 0) > 5
+            old_known_benchmark = bool(previous_report.get('known_ai_test_sample'))
         except (ValueError, TypeError, KeyError):
             pass
     with con:
@@ -1406,17 +1409,26 @@ def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, not
         # The threshold below applies to the share of sentences FLAGGED FOR
         # REVIEW; it is not a measured proportion of AI-authored content.
         fraction = result.get('flagged_sentence_percent')
-        if notify_team and fraction is not None and fraction > 5 and not old_flagged:
-            task = con.execute('SELECT order_number,source_account_id,writer_id FROM tasks WHERE id=?',(task_id,)).fetchone()
-            recipients = managers(con)
-            own = owner_user_for_source(con,task['source_account_id'])
-            if own: recipients.append(own)
-            if task['writer_id']: recipients.append(task['writer_id'])
-            notify(con, list(set(recipients)),
-                f'Order {task["order_number"]}: automatic document review flagged {fraction:.1f}% '
-                'of sentences for writing-pattern review (above the 5% alert threshold). '
-                'Open AI Detector for whole-sentence highlights and the PDF report. '
-                'This is NOT an AI-authorship percentage.',task_id)
+        if notify_team:
+            is_known_benchmark = bool(result.get('known_ai_test_sample'))
+            notify_benchmark = is_known_benchmark and not old_known_benchmark
+            notify_style = fraction is not None and fraction > 5 and not old_flagged
+            if notify_benchmark or notify_style:
+                task = con.execute('SELECT order_number,source_account_id,writer_id FROM tasks WHERE id=?',(task_id,)).fetchone()
+                recipients = managers(con)
+                own = owner_user_for_source(con,task['source_account_id'])
+                if own: recipients.append(own)
+                if task['writer_id']: recipients.append(task['writer_id'])
+                if notify_benchmark:
+                    message = (f'Order {task["order_number"]}: uploaded file exactly matches our known '
+                               '100% AI-generated TEST benchmark (verified by file hash, not by AI detection). '
+                               'Please replace this synthetic test file with legitimate work.')
+                else:
+                    message = (f'Order {task["order_number"]}: automatic document review flagged {fraction:.1f}% '
+                               'of sentences for writing-pattern review (above the 5% alert threshold). '
+                               'Open AI Detector for full-sentence highlights and PDF report. '
+                               'This is NOT an AI-authorship percentage.')
+                notify(con,list(set(recipients)),message,task_id)
     return result
 
 
@@ -1490,11 +1502,21 @@ def _local_pdf(report: dict, order_id: int, file_id: int, checked_at: str | None
         status=str(report.get('status','UNKNOWN')).replace('_',' ').title()
         if report.get('status')=='NO_STRONG_FLAGS' and float(report.get('flagged_sentence_percent') or 0)>5:
             status='Sentence alert: human review recommended; no submission hold'
+        known_benchmark = report.get('known_ai_test_sample')
+        if known_benchmark:
+            status = 'Known AI-generated test sample - submission held pending replacement/review'
+            story.append(Paragraph(
+                '<b>KNOWN AI-GENERATED TEST DOCUMENT - 100% declared AI origin.</b> '
+                'This exact file matches the recorded SHA-256 digest of a previously AI-generated benchmark. '
+                'This is a documented-source identification, NOT a detection model or an AI likelihood score. '
+                'A changed file may not match. Do not extrapolate this finding to other documents.', quote))
         entries=[('Status',status),('Writing-pattern points',f'{report.get("score") if report.get("score") is not None else "Not scored"} / 100'),
                  ('Word count',str(report.get('word_count',0))),('Sentences analyzed',str(n)),
                  ('Sentences flagged for review',f'{report.get("flagged_sentence_count",0)} / {n} ({share_text})'),
                  ('Notification rule','Above 5% flagged sentences (NOT AI-written percentage)'),
                  ('Method',str(report.get('method','local-writing-patterns')))]
+        if known_benchmark:
+            entries.insert(1,('Known test-file origin', '100% AI-generated by documented creation; exact SHA-256 file match (not inferred from style)'))
         tbl=Table([[Paragraph('<b>'+html_escape(k)+'</b>',small),Paragraph(html_escape(v),small)] for k,v in entries],
                   colWidths=[164,320],hAlign='LEFT')
         tbl.setStyle(TableStyle([('VALIGN',(0,0),(-1,-1),'TOP'),
@@ -2058,12 +2080,14 @@ def change_status(task_id: int, data: StatusChange, request: Request, background
                 raise HTTPException(409, 'Upload a final or revision file first. The built-in review is required.')
             override = con.execute('''SELECT id FROM local_review_overrides WHERE task_id=? AND file_id=?
                 ORDER BY id DESC LIMIT 1''',(task_id, latest_file['id'])).fetchone()
-            current = con.execute('''SELECT status,score FROM local_ai_reviews
+            current = con.execute('''SELECT status,score,report_json FROM local_ai_reviews
                 WHERE task_id=? AND file_id=? ORDER BY id DESC LIMIT 1''',
                 (task_id, latest_file['id'])).fetchone()
             if not override:
                 if not current:
                     raise HTTPException(409,'Built-in check is required for the latest file. Upload a supported TXT, DOCX, text-based PDF, or PPTX (up to 6 MB), or request documented manager review.')
+                if current['report_json'] and json.loads(current['report_json']).get('known_ai_test_sample'):
+                    raise HTTPException(409, 'Submission on hold: this exact upload matches a known AI-generated TEST document by file hash. The origin is documented for this test sample, not inferred from writing style. Upload your actual work or request documented human review.')
                 if current['status']=='REVIEW_SUGGESTED':
                     raise HTTPException(409, 'Submission on hold: built-in writing-pattern review identified passages to discuss or revise. Open AI Detector to view highlights. A manager can approve an exception after human review.')
                 if current['status'] != 'NO_STRONG_FLAGS':
