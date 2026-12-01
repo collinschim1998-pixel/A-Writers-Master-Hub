@@ -211,3 +211,19 @@
 
 /* 2026-11-30: attachment deletion, broadcast announcements, relative notification times */
 .attachment-entry{display:flex;align-items:center;gap:9px;margin:5px 0;min-width:0}.attachment-entry .attachment-item{min-width:0;flex:1}.attachment-entry .delete-file-btn{flex:0 0 auto;color:#a33b24;border-color:#f1bdb0;background:#fff7f4}.delete-file-btn{margin-left:6px!important}.announcement-composer{margin-bottom:18px;padding:20px}.announcement-composer form{max-width:760px}.announcement-composer .field{margin-bottom:14px}.announcements-list{display:flex;flex-direction:column;gap:12px}.announcement-card{border:1px solid #e2e8ed;border-radius:12px;padding:16px 18px;background:#fff}.announcement-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:8px}.announcement-card-head strong{font-size:15px;color:#1b354b}.announcement-card small{font-size:11px;color:#768998}.announcement-card p{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.7;color:#374c60;margin:5px 0 9px}.notif small{font-variant-numeric:tabular-nums}@media(max-width:600px){.attachment-entry{flex-wrap:wrap}.attachment-entry .delete-file-btn{margin-left:auto!important}.announcement-card-head{flex-direction:column;gap:3px}}
+
+/* AI Detector: dedicated screening workflow. */
+.ai-detector-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:18px 0}
+.ai-detector-stat{background:#fff;border:1px solid #e4e7eb;border-radius:14px;padding:17px;display:flex;flex-direction:column;gap:5px}
+.ai-detector-stat strong{font-size:25px;color:#202a35}
+.ai-detector-stat span{font-size:13px;color:#64748b}
+.ai-detector-panel{padding:22px}
+.ai-detector-list{display:flex;flex-direction:column;gap:12px;margin-top:18px}
+.ai-detector-entry{background:#fff;border:1px solid #e7eaf0;border-radius:12px;padding:17px}
+.ai-detector-entry-top{display:flex;align-items:start;justify-content:space-between;gap:16px}
+.ai-detector-entry h3{font-size:16px;margin:7px 0}
+.ai-detector-entry p{font-size:13px;color:#64748b;margin:4px 0}
+.ai-detector-result{display:flex;align-items:flex-end;flex-direction:column;min-width:160px;gap:5px;text-align:right}
+.ai-detector-result small{color:#64748b}
+.ai-detector-entry-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px}
+@media (max-width:650px){.ai-detector-summary{grid-template-columns:1fr}.ai-detector-entry-top{flex-direction:column}.ai-detector-result{align-items:flex-start;text-align:left;min-width:0}}

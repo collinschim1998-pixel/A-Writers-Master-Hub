@@ -1359,6 +1359,57 @@ def quality_configuration(request:Request):
     finally:con.close()
 
 
+@app.get('/api/ai-detector/queue')
+def ai_detector_queue(request: Request):
+    """Show only the current user's permitted orders and latest uploaded work.
+
+    The endpoint does NOT perform a detection: scores come exclusively from a
+    real provider result or an explicitly identified manual external review.
+    """
+    con, u = session_request(request)
+    try:
+        authorize(u, {'admin', 'editor', 'account_owner', 'writer'})
+        clause, params = visible_tasks_sql(u)
+        tasks = con.execute(f"""SELECT t.id, t.order_number, t.title, t.status, t.updated_at,
+                             w.name AS writer_name
+                             FROM tasks t LEFT JOIN users w ON w.id=t.writer_id
+                             WHERE {clause} ORDER BY t.updated_at DESC, t.id DESC LIMIT 150""", params).fetchall()
+        result = []
+        for task in tasks:
+            work = latest_work_file(con, task['id'])
+            score = latest_file_review(con, task['id'], work['id']) if work else None
+            job = (con.execute("""SELECT id, status, created_at, finished_at FROM ai_scan_jobs
+                         WHERE task_id=? AND file_id=? ORDER BY id DESC LIMIT 1""",
+                         (task['id'], work['id'])).fetchone() if work else None)
+            percentage = score['ai_percentage'] if score else None
+            provider = bool(score and score['note'].startswith('Grammarly AI Detection API scan #'))
+            file_name = work['original_name'] if work else None
+            supported = bool(work and Path(file_name).suffix.lower() in GRAMMARLY_EXTS
+                             and work['size_bytes'] <= GRAMMARLY_MAX_BYTES)
+            result.append({
+                'task_id': task['id'], 'order_number': task['order_number'],
+                'title': task['title'], 'status': task['status'],
+                'writer_name': task['writer_name'],
+                'file_id': work['id'] if work else None,
+                'file_name': file_name,
+                'file_size': work['size_bytes'] if work else None,
+                'file_uploaded_at': work['created_at'] if work else None,
+                'supported': supported,
+                'ai_percentage': percentage,
+                'source': 'provider' if provider else 'external-manual' if score else None,
+                'review_required': bool(percentage is not None and percentage > AI_REVIEW_LIMIT),
+                'scan_status': job['status'] if job else None,
+                'scan_requested_at': job['created_at'] if job else None,
+                'scan_finished_at': job['finished_at'] if job else None,
+            })
+        return {'items': result, 'provider_connected': bool(GRAMMARLY_TOKEN),
+                'provider': 'Grammarly AI Detection API (Beta)',
+                'strict_gate': AI_GATE_ENABLED, 'review_threshold': AI_REVIEW_LIMIT,
+                'note': 'AI screening is an imperfect indicator, not proof of authorship.'}
+    finally:
+        con.close()
+
+
 @app.post('/api/tasks/{task_id}/ai-scan/{file_id}')
 def start_ai_scan(task_id:int,file_id:int,request:Request):
     con,u=session_request(request,csrf=True)
@@ -1371,6 +1422,9 @@ def start_ai_scan(task_id:int,file_id:int,request:Request):
         file_row=con.execute("SELECT * FROM task_files WHERE task_id=? AND id=? AND deleted_at IS NULL",(task_id,file_id)).fetchone()
         if not file_row or file_row['category'] not in ('final','revision'):
             raise HTTPException(404,'Upload a completed-work or revision file first.')
+        newest = latest_work_file(con, task_id)
+        if not newest or newest['id'] != file_id:
+            raise HTTPException(409,'This file is not the latest completed-work upload. Select the newest final or revision file.')
         if not GRAMMARLY_TOKEN:
             raise HTTPException(503,'Automatic scanning is not connected. Ask the administrator to configure an authorized Grammarly AI API access token.')
         if Path(file_row['original_name']).suffix.lower() not in GRAMMARLY_EXTS or file_row['size_bytes']>GRAMMARLY_MAX_BYTES:
