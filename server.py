@@ -34,6 +34,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from local_ai_review import analyze_file, LOCAL_EXTENSIONS, MAX_REVIEW_BYTES, LOCAL_REVIEW_THRESHOLD
 
 HERE = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get('AWH_DB', str(HERE / 'data' / 'hub.sqlite')))
@@ -48,7 +49,7 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 # A provider result is an estimate, not proof of authorship. Review remains human-led.
 AI_REVIEW_LIMIT = 10.0
 AI_GATE_ENABLED = os.environ.get('AWH_AI_GATE_ENABLED', '0').strip().lower() in ('1','true','yes')
-GRAMMARLY_TOKEN = os.environ.get('AWH_GRAMMARLY_AI_TOKEN','').strip()
+GRAMMARLY_TOKEN = ''  # External scanning intentionally disabled in built-in-only version.
 GRAMMARLY_AI_URL = 'https://api.grammarly.com/ecosystem/api/v1/ai-detection'
 GRAMMARLY_EXTS = {'.doc','.docx','.odt','.txt','.rtf'}
 GRAMMARLY_MAX_BYTES = 4 * 1024 * 1024
@@ -420,6 +421,28 @@ def initialize():
           finished_at TEXT
         );
         CREATE INDEX IF NOT EXISTS ix_ai_scan_task_file ON ai_scan_jobs(task_id,file_id,id);
+        CREATE TABLE IF NOT EXISTS local_ai_reviews (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id INTEGER NOT NULL REFERENCES tasks(id),
+          file_id INTEGER NOT NULL REFERENCES task_files(id),
+          reviewed_by INTEGER NOT NULL REFERENCES users(id),
+          checked_at TEXT NOT NULL,
+          method TEXT NOT NULL DEFAULT 'local-writing-patterns-v1',
+          file_sha256 TEXT NOT NULL,
+          score INTEGER,
+          status TEXT NOT NULL,
+          report_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_local_ai_review_task_file ON local_ai_reviews(task_id,file_id,id);
+        CREATE TABLE IF NOT EXISTS local_review_overrides (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id INTEGER NOT NULL REFERENCES tasks(id),
+          file_id INTEGER NOT NULL REFERENCES task_files(id),
+          approved_by INTEGER NOT NULL REFERENCES users(id),
+          reason TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_local_overrides_file ON local_review_overrides(task_id,file_id,id);
         ''')
         # Backfill pre-update requests from their linked order's bidder, preserving all records.
         con.execute('''UPDATE client_requests SET bidder_id=(SELECT bidder_id FROM tasks WHERE tasks.id=client_requests.linked_task_id)
@@ -1353,10 +1376,117 @@ def save_grammarly_result(con, job, payload):
 def quality_configuration(request:Request):
     con,u=session_request(request)
     try:
-        return {'limit':AI_REVIEW_LIMIT,'strict_gate':AI_GATE_ENABLED,'provider_connected':bool(GRAMMARLY_TOKEN),
-                'provider':'Grammarly AI Detection API (beta)' if GRAMMARLY_TOKEN else None,
-                'notes':'A detector score is a screening estimate and cannot establish authorship.'}
+        return {'strict_gate':True,'provider_connected':False,'provider':None,
+                'local_threshold':LOCAL_REVIEW_THRESHOLD,
+                'notes':'The built-in checker flags writing patterns, not verified AI authorship.'}
     finally:con.close()
+
+
+def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, notify_team: bool = False):
+    """Local-only writing-pattern review, never a verified AI-authorship percentage."""
+    path = UPLOAD_FOLDER / str(task_id) / file_row['stored_name']
+    if not path.is_file():
+        raise ValueError('The uploaded document is unavailable in storage.')
+    result = analyze_file(path)
+    with con:
+        con.execute("""INSERT INTO local_ai_reviews
+            (task_id,file_id,reviewed_by,checked_at,file_sha256,score,status,report_json)
+            VALUES(?,?,?,?,?,?,?,?)""",
+            (task_id,file_row['id'],reviewer_id,timestamp(),result['sha256'],
+             result.get('score'),result['status'],json.dumps(result,ensure_ascii=False)))
+        if notify_team and result['status'] == 'REVIEW_SUGGESTED':
+            task = con.execute('SELECT order_number,source_account_id,writer_id FROM tasks WHERE id=?',(task_id,)).fetchone()
+            recipients = managers(con)
+            own = owner_user_for_source(con,task['source_account_id'])
+            if own: recipients.append(own)
+            notify(con,[r for r in set(recipients) if r != reviewer_id],
+                f'Order {task["order_number"]}: built-in writing-pattern checker suggests manual review. '
+                'This is not proof of AI authorship.',task_id)
+    return result
+
+
+class LocalReviewOverrideRequest(BaseModel):
+    reason: str = Field(min_length=30, max_length=2000)
+
+
+@app.get('/api/tasks/{task_id}/local-ai-report/{file_id}')
+def get_local_report(task_id: int, file_id: int, request: Request):
+    con, user = session_request(request)
+    try:
+        fetch_task(con,task_id,user)
+        authorize(user,{'admin','editor','account_owner','writer'})
+        file_row = con.execute('''SELECT * FROM task_files WHERE id=? AND task_id=?
+                           AND deleted_at IS NULL''',(file_id,task_id)).fetchone()
+        if not file_row or not can_read_upload(user,file_row):
+            raise HTTPException(404,'File not available.')
+        if user['role']=='writer':
+            task = fetch_task(con,task_id,user)
+            if task['writer_id']!=user['id']:
+                raise HTTPException(403,'Not your assigned order.')
+        row=con.execute('''SELECT report_json,checked_at FROM local_ai_reviews
+                    WHERE task_id=? AND file_id=? ORDER BY id DESC LIMIT 1''',
+                    (task_id,file_id)).fetchone()
+        result=json.loads(row['report_json']) if row else None
+        override=con.execute('''SELECT o.reason,o.created_at,u.name AS reviewer
+                     FROM local_review_overrides o JOIN users u ON u.id=o.approved_by
+                     WHERE o.task_id=? AND o.file_id=? ORDER BY o.id DESC LIMIT 1''',
+                     (task_id,file_id)).fetchone()
+        return {'file_id':file_id,'report':result,
+                'checked_at':row['checked_at'] if row else None,
+                'override':dict(override) if override else None}
+    finally:
+        con.close()
+
+
+@app.post('/api/tasks/{task_id}/local-ai-override/{file_id}')
+def override_local_report(task_id: int, file_id: int, body: LocalReviewOverrideRequest,
+                          request: Request):
+    con, user = session_request(request,csrf=True)
+    try:
+        authorize(user,{'admin','editor','account_owner'})
+        task=fetch_task(con,task_id,user)
+        file_row=latest_work_file(con,task_id)
+        if not file_row or file_row['id']!=file_id:
+            raise HTTPException(409,'Only the latest submitted work file can receive a manual exception.')
+        reason=body.reason.strip()
+        if len(reason)<30:
+            raise HTTPException(400,'Document your manual review in at least 30 characters.')
+        with con:
+            con.execute('''INSERT INTO local_review_overrides
+                (task_id,file_id,approved_by,reason,created_at) VALUES(?,?,?,?,?)''',
+                (task_id,file_id,user['id'],reason,timestamp()))
+            notify(con,[task['writer_id']],
+                f'Order {task["order_number"]}: a manager completed a documented manual writing-pattern review for your latest file.',task_id)
+        return {'ok':True,'message':'Human-review exception recorded for this file only. No AI-authorship conclusion was made.'}
+    finally:
+        con.close()
+
+
+@app.post('/api/tasks/{task_id}/local-ai-review/{file_id}')
+def review_file_locally(task_id: int, file_id: int, request: Request):
+    """Analyze only the latest authorized completed-work upload, entirely on server."""
+    con, u = session_request(request, csrf=True)
+    try:
+        task = fetch_task(con,task_id,u)
+        authorize(u,{'admin','editor','account_owner','writer'})
+        if u['role']=='writer' and task['writer_id']!=u['id']:
+            raise HTTPException(403,'This order is not assigned to you.')
+        work = latest_work_file(con,task_id)
+        if work is None or work['id'] != file_id:
+            raise HTTPException(409,'Only the latest completed-work or revision file can be checked.')
+        if not can_read_upload(u, work):
+            raise HTTPException(403,'Access denied.')
+        if Path(work['original_name']).suffix.lower() not in LOCAL_EXTENSIONS:
+            raise HTTPException(400,'Use TXT, DOCX, PDF (selectable text), or PPTX for built-in review.')
+        if work['size_bytes'] > MAX_REVIEW_BYTES:
+            raise HTTPException(413,'The built-in checker supports files up to 6 MB.')
+        try:
+            result=perform_builtin_review(con,task_id,work,u['id'],notify_team=False)
+        except ValueError as err:
+            raise HTTPException(422,str(err))
+        return result
+    finally:
+        con.close()
 
 
 @app.get('/api/ai-detector/queue')
@@ -1386,7 +1516,15 @@ def ai_detector_queue(request: Request):
             file_name = work['original_name'] if work else None
             supported = bool(work and Path(file_name).suffix.lower() in GRAMMARLY_EXTS
                              and work['size_bytes'] <= GRAMMARLY_MAX_BYTES)
+            previous = (con.execute('''SELECT * FROM local_ai_reviews
+                        WHERE task_id=? AND file_id=? ORDER BY id DESC LIMIT 1''',
+                        (task['id'],work['id'])).fetchone() if work else None)
+            local_result = json.loads(previous['report_json']) if previous else None
+            local_supported = bool(work and Path(file_name).suffix.lower() in LOCAL_EXTENSIONS
+                                   and work['size_bytes']<=MAX_REVIEW_BYTES)
             result.append({
+                'local_review': local_result,
+                'local_supported': local_supported,
                 'task_id': task['id'], 'order_number': task['order_number'],
                 'title': task['title'], 'status': task['status'],
                 'writer_name': task['writer_name'],
@@ -1402,16 +1540,19 @@ def ai_detector_queue(request: Request):
                 'scan_requested_at': job['created_at'] if job else None,
                 'scan_finished_at': job['finished_at'] if job else None,
             })
-        return {'items': result, 'provider_connected': bool(GRAMMARLY_TOKEN),
-                'provider': 'Grammarly AI Detection API (Beta)',
-                'strict_gate': AI_GATE_ENABLED, 'review_threshold': AI_REVIEW_LIMIT,
-                'note': 'AI screening is an imperfect indicator, not proof of authorship.'}
+        return {'items': result, 'provider_connected': False,
+                'provider': None,
+                'strict_gate': True, 'review_threshold': None,
+                'local_threshold': LOCAL_REVIEW_THRESHOLD,
+                'local_available': True,
+                'note': 'Local pattern scores (0–100 points) are not AI-generated percentages and are never proof of authorship.'}
     finally:
         con.close()
 
 
 @app.post('/api/tasks/{task_id}/ai-scan/{file_id}')
 def start_ai_scan(task_id:int,file_id:int,request:Request):
+    raise HTTPException(410, 'External scanning was removed. Use the built-in writing-pattern checker.')
     con,u=session_request(request,csrf=True)
     try:
         task=fetch_task(con,task_id,u)
@@ -1455,6 +1596,7 @@ def start_ai_scan(task_id:int,file_id:int,request:Request):
 
 @app.get('/api/tasks/{task_id}/ai-scan/{file_id}')
 def get_ai_scan(task_id:int,file_id:int,request:Request):
+    raise HTTPException(410, 'External scanning was removed. Use the built-in writing-pattern checker.')
     con,u=session_request(request)
     try:
         task=fetch_task(con,task_id,u)
@@ -1481,6 +1623,7 @@ def quality_checks(task_id:int,request:Request):
 
 @app.post('/api/tasks/{task_id}/quality')
 def record_quality(task_id:int,data:QualityReviewCreate,request:Request):
+    raise HTTPException(410, 'External manual scores are retired. Use built-in writing-pattern reviews instead.')
     con,u=session_request(request,csrf=True)
     try:
         authorize(u,{'admin','editor','account_owner'})
@@ -1800,22 +1943,21 @@ def change_status(task_id: int, data: StatusChange, request: Request, background
         if status in ('In Review', 'Revision Requested') and len(note) < 8:
             raise HTTPException(400, 'Include an update or revision note of at least 8 characters.')
         if status in ('In Review','Approved'):
-            latest_file=latest_work_file(con,task_id)
-            if AI_GATE_ENABLED and not latest_file:
-                raise HTTPException(409,'Upload a final or revision file before submitting for review.')
-            if latest_file:
-                check=latest_file_review(con,task_id,latest_file['id'])
-                if AI_GATE_ENABLED and not check:
-                    raise HTTPException(409,'AI screening is required for the latest document. Run the connected AI check or ask your editor to record a genuine external result.')
-                if AI_GATE_ENABLED and GRAMMARLY_TOKEN and check and not check['note'].startswith('Grammarly AI Detection API scan #'):
-                    raise HTTPException(409,'The connected AI detector must check the latest file before submission. A manually entered score cannot replace a provider result.')
-                if check and check['ai_percentage']>AI_REVIEW_LIMIT:
-                    raise HTTPException(409,f'AI screening flagged {check["ai_percentage"]:g}% (>10%) on the latest file. This submission is held for review. Correct or explain the flagged passages and upload a new version; no automatic penalty applies.')
-        if status == 'Approved':
-            latest=con.execute('SELECT ai_percentage,grammar_issues FROM quality_reviews WHERE task_id=? ORDER BY id DESC LIMIT 1',(task_id,)).fetchone()
-            flagged=bool(latest and ((latest['ai_percentage'] is not None and latest['ai_percentage']>AI_REVIEW_LIMIT) or (latest['grammar_issues'] is not None and latest['grammar_issues']>=1)))
-            if flagged and len(note)<20:
-                raise HTTPException(409,'The last quality review raised concerns. Request a revision or enter a documented review reason to approve this submission.')
+            latest_file = latest_work_file(con, task_id)
+            if not latest_file:
+                raise HTTPException(409, 'Upload a final or revision file first. The built-in review is required.')
+            override = con.execute('''SELECT id FROM local_review_overrides WHERE task_id=? AND file_id=?
+                ORDER BY id DESC LIMIT 1''',(task_id, latest_file['id'])).fetchone()
+            current = con.execute('''SELECT status,score FROM local_ai_reviews
+                WHERE task_id=? AND file_id=? ORDER BY id DESC LIMIT 1''',
+                (task_id, latest_file['id'])).fetchone()
+            if not override:
+                if not current:
+                    raise HTTPException(409,'Built-in check is required for the latest file. Upload a supported TXT, DOCX, text-based PDF, or PPTX (up to 6 MB), or request documented manager review.')
+                if current['status']=='REVIEW_SUGGESTED':
+                    raise HTTPException(409, 'Submission on hold: built-in writing-pattern review identified passages to discuss or revise. Open AI Detector to view highlights. A manager can approve an exception after human review.')
+                if current['status'] != 'NO_STRONG_FLAGS':
+                    raise HTTPException(409, 'The latest file could not be conclusively checked (too short or unreadable). Upload a readable document, or ask a manager for documented manual review.')
         if len(note) > 3000: raise HTTPException(400, 'Note is too long.')
         with con:
             now=timestamp()
@@ -1932,7 +2074,19 @@ async def upload_task_file(task_id: int, request: Request,
                        f'{u["name"]} attached {original_name} to task #{task_id}.', task_id)
             row = con.execute('''SELECT f.*, x.name AS uploader_name FROM task_files f
                                  JOIN users x ON x.id=f.uploader_id WHERE f.id=?''', (file_id,)).fetchone()
-            return file_row_to_public(row)
+            response = file_row_to_public(row)
+            if role=='writer' and category in ('draft','final','revision') and ext in LOCAL_EXTENSIONS and size<=MAX_REVIEW_BYTES:
+                # Built-in scanner failure must never erase an otherwise valid upload.
+                try:
+                    response['local_review'] = perform_builtin_review(
+                        con,task_id,row,u['id'],notify_team=(role=='writer'))
+                except (ValueError, OSError, Exception) as err:
+                    # Keep the upload for a human review, but never claim it passed.
+                    response['local_review'] = {'status':'ERROR','message':str(err)[:180]}
+            elif role=='writer' and category in ('draft','final','revision'):
+                response['local_review']={'status':'UNSUPPORTED',
+                    'message':'Built-in scan needs TXT, DOCX, text-based PDF or PPTX up to 6 MB. A manager can review other files manually.'}
+            return response
         except Exception:
             try:
                 stored_path.unlink(missing_ok=True)
