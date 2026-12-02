@@ -251,3 +251,11 @@
 .review-passage p{font-size:12px;color:#5b6671;margin:0}
 .review-highlight{background:#ffd597;color:#222;padding:2px 3px;border-radius:3px;border-bottom:2px solid #e47614}
 @media(max-width:700px){.review-score{display:block}.scan-progress-banner{left:15px;right:15px;bottom:15px}}
+/* V5 contextual model: distinct advisory highlight categories, not authorship verdicts */
+.contextual-results{margin:16px 0;padding:14px;border:1px solid #d9e1e6;border-radius:12px;background:#fafcfd}
+.context-legend{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.context-generation,.context-paraphrase{padding:2px 5px;color:#182c3b;border-radius:4px;overflow-wrap:anywhere}
+.context-generation{background:#d6f2fa}.context-paraphrase{background:#eaddfa}
+.scan-label{display:block;font-weight:650;margin:15px 0 7px}
+#private-scan-form textarea{font:inherit;padding:14px;border:1px solid #ccd5dd;border-radius:12px;background:white}
+#private-scan-result{margin-top:18px;overflow-wrap:anywhere}

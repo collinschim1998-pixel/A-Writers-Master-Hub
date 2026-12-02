@@ -393,14 +393,23 @@ def analyze_text(text: str) -> dict:
     return base
 
 
-def analyze_file(path: Path) -> dict:
-    text = extract_text(path)
+def analyze_document_text(text: str) -> dict:
     result = analyze_text(text)
     from statistical_ai import analyze_statistics, report_signals
     stats = analyze_statistics(text)
     result["statistics"] = stats
     result["signals"].extend(report_signals(stats))
     result["method"] += "+statistical-v1"
+    from window_ai import analyze_windows, report_signal
+    context = analyze_windows(text)
+    result['window_analysis'] = context
+    result['signals'].insert(0, report_signal(context))
+    result['method'] += '+context-window-v1'
+    return result
+
+
+def analyze_file(path: Path) -> dict:
+    result = analyze_document_text(extract_text(path))
     result['sha256'] = sha256(path.read_bytes()).hexdigest()
     result['file_extension'] = path.suffix.lower()
     if result['sha256'] == KNOWN_AI_BENCHMARK_SHA256:

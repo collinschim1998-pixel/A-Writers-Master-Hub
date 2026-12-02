@@ -34,7 +34,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from local_ai_review import analyze_file, LOCAL_EXTENSIONS, MAX_REVIEW_BYTES, LOCAL_REVIEW_THRESHOLD
+from local_ai_review import analyze_file, analyze_document_text, MAX_EXTRACTED_CHARS, LOCAL_EXTENSIONS, MAX_REVIEW_BYTES, LOCAL_REVIEW_THRESHOLD
 
 HERE = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get('AWH_DB', str(HERE / 'data' / 'hub.sqlite')))
@@ -1394,12 +1394,14 @@ def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, not
     old_flagged = False
     old_known_benchmark = False
     old_model_flag = False
+    old_window_flag = False
     if previous:
         try:
             previous_report = json.loads(previous['report_json'])
             old_flagged = float(previous_report.get('flagged_sentence_percent') or 0) > 5
             old_known_benchmark = bool(previous_report.get('known_ai_test_sample'))
             old_model_flag = bool(previous_report.get('statistics', {}).get('classifier', {}).get('review_suggested'))
+            old_window_flag = float(previous_report.get('window_analysis', {}).get('flagged_sentence_percent') or 0) > 5
         except (ValueError, TypeError, KeyError):
             pass
     with con:
@@ -1416,7 +1418,8 @@ def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, not
             notify_benchmark = is_known_benchmark and not old_known_benchmark
             notify_style = fraction is not None and fraction > 5 and not old_flagged
             notify_model = bool(result.get('statistics', {}).get('classifier', {}).get('review_suggested')) and not old_model_flag
-            if notify_benchmark or notify_style or notify_model:
+            notify_window = float(result.get('window_analysis', {}).get('flagged_sentence_percent') or 0) > 5 and not old_window_flag
+            if notify_benchmark or notify_style or notify_model or notify_window:
                 task = con.execute('SELECT order_number,source_account_id,writer_id FROM tasks WHERE id=?',(task_id,)).fetchone()
                 recipients = managers(con)
                 own = owner_user_for_source(con,task['source_account_id'])
@@ -1426,15 +1429,19 @@ def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, not
                     message = (f'Order {task["order_number"]}: uploaded file exactly matches our known '
                                '100% AI-generated TEST benchmark (verified by file hash, not by AI detection). '
                                'Please replace this synthetic test file with legitimate work.')
-                else:
+                elif notify_style:
                     message = (f'Order {task["order_number"]}: automatic document review flagged {fraction:.1f}% '
                                'of sentences for writing-pattern review (above the 5% alert threshold). '
                                'Open AI Detector for full-sentence highlights and PDF report. '
                                'This is NOT an AI-authorship percentage.')
+                else:
+                    message = f'Order {task["order_number"]}: local model review recommends human assessment. This is not proof of AI authorship.'
                 if notify_model:
                     message += ' Local statistical classifier also recommends human review; its score is not a percentage of AI-authored text.' if (notify_benchmark or notify_style) else ''
                     if not (notify_benchmark or notify_style):
                         message = f'Order {task["order_number"]}: local statistical classifier recommends human review. Open AI Detector for details. This is not proof of AI authorship.'
+                if notify_window:
+                    message += f" Contextual classifier flagged {result['window_analysis']['flagged_sentence_percent']:.1f}% of qualifying sentences (above 5%); human review only."
                 notify(con,list(set(recipients)),message,task_id)
     return result
 
@@ -1474,7 +1481,7 @@ def get_local_report(task_id: int, file_id: int, request: Request):
 
 
 
-def _local_pdf(report: dict, order_id: int, file_id: int, checked_at: str | None) -> bytes:
+def _local_pdf(report: dict, order_id: int | None, file_id: int | None, checked_at: str | None) -> bytes:
     """Downloadable document-quality review; always state methodological limits."""
     from reportlab.lib.utils import simpleSplit
     from reportlab.pdfbase.ttfonts import TTFont
@@ -1495,7 +1502,7 @@ def _local_pdf(report: dict, order_id: int, file_id: int, checked_at: str | None
                          borderColor=colors.HexColor('#ECA26D'),borderPadding=8,
                          borderWidth=.8,backColor=colors.HexColor('#FFF3E9'))
     story=[Paragraph('A Writers Master Hub | Document Review',title),
-           Paragraph(f'<b>Order ID:</b> {order_id} &nbsp;&nbsp; <b>File ID:</b> {file_id}',body),
+           Paragraph('Private standalone scan · No order attached' if order_id is None else f'<b>Order ID:</b> {order_id} &nbsp;&nbsp; <b>File ID:</b> {file_id}',body),
            Paragraph(f'<b>Checked:</b> {html_escape(str(checked_at or "Not checked"))}',body),
            Paragraph('This report identifies repeated or formulaic writing patterns, including possible reworded sentences. '
                      'It does NOT determine AI authorship or provide a validated AI-generated percentage.',body),
@@ -1511,7 +1518,7 @@ def _local_pdf(report: dict, order_id: int, file_id: int, checked_at: str | None
             status='Sentence alert: human review recommended; no submission hold'
         known_benchmark = report.get('known_ai_test_sample')
         if known_benchmark:
-            status = 'Known AI-generated test sample - submission held pending replacement/review'
+            status = 'Known AI-generated test sample (documented origin)' if order_id is None else 'Known AI-generated test sample - submission held pending replacement/review'
             story.append(Paragraph(
                 '<b>KNOWN AI-GENERATED TEST DOCUMENT - 100% declared AI origin.</b> '
                 'This exact file matches the recorded SHA-256 digest of a previously AI-generated benchmark. '
@@ -1520,7 +1527,7 @@ def _local_pdf(report: dict, order_id: int, file_id: int, checked_at: str | None
         entries=[('Status',status),('Writing-pattern points',f'{report.get("score") if report.get("score") is not None else "Not scored"} / 100'),
                  ('Word count',str(report.get('word_count',0))),('Sentences analyzed',str(n)),
                  ('Sentences flagged for review',f'{report.get("flagged_sentence_count",0)} / {n} ({share_text})'),
-                 ('Notification rule','Above 5% flagged sentences (NOT AI-written percentage)'),
+                 ('Notification rule','No team notifications for private scans' if order_id is None else 'Above 5% flagged sentences (NOT AI-written percentage)'),
                  ('Method',str(report.get('method','local-writing-patterns')))]
         if known_benchmark:
             entries.insert(1,('Known test-file origin', '100% AI-generated by documented creation; exact SHA-256 file match (not inferred from style)'))
@@ -1537,6 +1544,19 @@ def _local_pdf(report: dict, order_id: int, file_id: int, checked_at: str | None
                     html_escape(item.get('detail','')),body))
         if not report.get('signals'):
             story.append(Paragraph('No strong recurring writing-pattern findings in the readable text.',body))
+        wa=report.get('window_analysis',{})
+        if wa:
+            story.append(Paragraph('Contextual model review',head))
+            story.append(Paragraph(html_escape(wa.get('message','')),body))
+            if wa.get('status')=='READY':
+                story.append(Paragraph(f"<b>Generation-review share:</b> {wa['generation_word_share']:.2f}% &nbsp; <b>Conditional paraphrase-review share:</b> {wa['paraphrase_word_share']:.2f}% of qualifying words. Model flags, not proven AI text.",body))
+                for row in wa['passages']:
+                    para=row['category']=='paraphrase_review'
+                    style=ParagraphStyle('ContextQuote',parent=quote,backColor=colors.HexColor('#F1E9FF' if para else '#E2F5FA'),borderColor=colors.HexColor('#BCA1E7' if para else '#77C8D8'))
+                    story.append(Paragraph(f"<b>Context sentence {row['sentence_number']} · {'Conditional paraphrase review' if para else 'Generation review'}</b> (contextual score {row['generation_score']:.3f})",small))
+                    story.append(Paragraph(html_escape(row['text']),style))
+                if wa.get('display_truncated'): story.append(Paragraph('First 100 flagged sentences displayed; summary includes all analyzed sentences.',small))
+                story.append(Paragraph('Held-out document evaluation: '+html_escape(json.dumps(wa.get('test_metrics',{}))),small))
         story.append(Paragraph('Full-sentence passages to review',head))
         passages=report.get('passages',[])[:32]
         if not passages:
@@ -1564,6 +1584,52 @@ def _local_pdf(report: dict, order_id: int, file_id: int, checked_at: str | None
         canvas.restoreState()
     pdf.build(story,onFirstPage=footer,onLaterPages=footer)
     return output.getvalue()
+
+
+# Private scans are deliberately separate from orders, with no saved report or notifications.
+import base64 as _scan_base64
+import tempfile as _scan_tempfile
+import threading as _scan_threading
+_PRIVATE_SCAN_LOCK = _scan_threading.Lock()
+
+@app.post('/api/private-ai-scan')
+def private_ai_scan(request: Request, text: str = Form(default=''), file: UploadFile | None = File(default=None)):
+    con, user = session_request(request,csrf=True)
+    try:
+        authorize(user,{'admin','editor','account_owner','writer'})
+    finally:
+        con.close()
+    text=text.strip()
+    if bool(text)==bool(file and file.filename):
+        raise HTTPException(400,'Choose exactly one input: paste text OR upload a document.')
+    if len(text)>MAX_EXTRACTED_CHARS:
+        raise HTTPException(413,'Pasted text is too long. Split into smaller documents.')
+    if not _PRIVATE_SCAN_LOCK.acquire(blocking=False):
+        raise HTTPException(429,'Private scanner is busy. Try again shortly.')
+    try:
+        if file and file.filename:
+            suffix=Path(file.filename).suffix.lower()
+            if suffix not in LOCAL_EXTENSIONS:
+                raise HTTPException(400,'Supported files: TXT, DOCX, text-based PDF, PPTX.')
+            with _scan_tempfile.TemporaryDirectory(prefix='awmh-private-') as td:
+                p=Path(td)/('document'+suffix)
+                data=file.file.read(MAX_REVIEW_BYTES+1)
+                if not data or len(data)>MAX_REVIEW_BYTES:
+                    raise HTTPException(413,'Select a nonempty document no larger than 6 MB.')
+                p.write_bytes(data)
+                report=analyze_file(p)
+        else:
+            report=analyze_document_text(text)
+        report['private_scan']=True
+        checked=timestamp()
+        pdf=_local_pdf(report,None,None,checked)
+        from fastapi.responses import JSONResponse
+        return JSONResponse({'report':report,'checked_at':checked,'pdf_base64':_scan_base64.b64encode(pdf).decode('ascii')},headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from exc
+    finally:
+        if file: file.file.close()
+        _PRIVATE_SCAN_LOCK.release()
 
 
 @app.get('/api/tasks/{task_id}/local-ai-report-pdf/{file_id}')
