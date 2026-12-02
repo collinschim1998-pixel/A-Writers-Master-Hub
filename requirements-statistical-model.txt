@@ -1,0 +1,3 @@
+# Optional. Install CPU PyTorch separately first (see INSTALL-STATISTICAL-REVIEW.md).
+transformers>=4.48,<5
+safetensors>=0.4,<1

@@ -1393,11 +1393,13 @@ def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, not
         (task_id, file_row['id'])).fetchone()
     old_flagged = False
     old_known_benchmark = False
+    old_model_flag = False
     if previous:
         try:
             previous_report = json.loads(previous['report_json'])
             old_flagged = float(previous_report.get('flagged_sentence_percent') or 0) > 5
             old_known_benchmark = bool(previous_report.get('known_ai_test_sample'))
+            old_model_flag = bool(previous_report.get('statistics', {}).get('classifier', {}).get('review_suggested'))
         except (ValueError, TypeError, KeyError):
             pass
     with con:
@@ -1413,7 +1415,8 @@ def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, not
             is_known_benchmark = bool(result.get('known_ai_test_sample'))
             notify_benchmark = is_known_benchmark and not old_known_benchmark
             notify_style = fraction is not None and fraction > 5 and not old_flagged
-            if notify_benchmark or notify_style:
+            notify_model = bool(result.get('statistics', {}).get('classifier', {}).get('review_suggested')) and not old_model_flag
+            if notify_benchmark or notify_style or notify_model:
                 task = con.execute('SELECT order_number,source_account_id,writer_id FROM tasks WHERE id=?',(task_id,)).fetchone()
                 recipients = managers(con)
                 own = owner_user_for_source(con,task['source_account_id'])
@@ -1428,6 +1431,10 @@ def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, not
                                'of sentences for writing-pattern review (above the 5% alert threshold). '
                                'Open AI Detector for full-sentence highlights and PDF report. '
                                'This is NOT an AI-authorship percentage.')
+                if notify_model:
+                    message += ' Local statistical classifier also recommends human review; its score is not a percentage of AI-authored text.' if (notify_benchmark or notify_style) else ''
+                    if not (notify_benchmark or notify_style):
+                        message = f'Order {task["order_number"]}: local statistical classifier recommends human review. Open AI Detector for details. This is not proof of AI authorship.'
                 notify(con,list(set(recipients)),message,task_id)
     return result
 
