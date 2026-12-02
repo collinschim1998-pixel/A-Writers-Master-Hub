@@ -1549,7 +1549,10 @@ def _local_pdf(report: dict, order_id: int | None, file_id: int | None, checked_
             story.append(Paragraph('Contextual model review',head))
             story.append(Paragraph(html_escape(wa.get('message','')),body))
             if wa.get('status')=='READY':
-                story.append(Paragraph(f"<b>Generation-review share:</b> {wa['generation_word_share']:.2f}% &nbsp; <b>Conditional paraphrase-review share:</b> {wa['paraphrase_word_share']:.2f}% of qualifying words. Model flags, not proven AI text.",body))
+                para_share = ('Not available' if wa.get('paraphrase_word_share') is None else f"{wa['paraphrase_word_share']:.2f}%")
+                story.append(Paragraph(f"<b>Generation-review share:</b> {wa['generation_word_share']:.2f}% &nbsp; <b>Conditional paraphrase-review share:</b> {para_share}. Shares of qualifying words flagged, not proven AI text.",body))
+                if wa.get('model_id'):
+                    story.append(Paragraph('Model: '+html_escape(wa['model_id'])+f"; screening threshold {wa['generation_threshold']:.2f}; mean context score {wa['mean_context_score']:.3f} (not AI-content percentage).",small))
                 for row in wa['passages']:
                     para=row['category']=='paraphrase_review'
                     style=ParagraphStyle('ContextQuote',parent=quote,backColor=colors.HexColor('#F1E9FF' if para else '#E2F5FA'),borderColor=colors.HexColor('#BCA1E7' if para else '#77C8D8'))

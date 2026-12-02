@@ -77,6 +77,10 @@ def analyze_windows(text):
     try: s,w=windows(text)
     except ValueError as exc: return {'status':'INSUFFICIENT','message':str(exc)}
     base={'version':VERSION,'window_count':len(w),'sentence_count':len(s),'qualifying_words':sum(len(tokens(x)) for x in s),'target_words':TARGET_WORDS,'message':'Window scores are contextual screening signals, not independent sentence probabilities or proof of authorship.'}
+    neural_path=os.environ.get('AWH_NEURAL_MODEL_DIR','').strip()
+    if neural_path:
+        from neural_ai import analyze_neural
+        return analyze_neural(s,w,neural_path)
     path=os.environ.get('AWH_WINDOW_CLASSIFIER_PATH','').strip()
     if not path:
         return dict(base,status='NOT_CONFIGURED',message='Overlapping windows prepared; no trained two-stage window classifier is installed. No AI or paraphrase scores available.')
@@ -97,6 +101,9 @@ def analyze_windows(text):
 def report_signal(r):
     if r['status']!='READY':
         detail=r['message']
+    elif r.get('paraphrase_available') is False:
+        detail=(f"Pretrained academic classifier: {r['generation_word_share']:.2f}% of qualifying words flagged. "
+                'Contextual screening only; paraphrase classifier unavailable. Not independently validated locally.')
     else:
         detail=(f"{r['window_count']} overlapping windows, {r['sentence_count']} qualifying sentences. "
                 f"Generation-review share {r['generation_word_share']:.2f}% and conditional paraphrase-review share {r['paraphrase_word_share']:.2f}% of qualifying words. "
