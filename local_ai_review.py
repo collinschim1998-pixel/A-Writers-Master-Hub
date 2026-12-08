@@ -400,6 +400,11 @@ def analyze_document_text(text: str) -> dict:
     result["statistics"] = stats
     result["signals"].extend(report_signals(stats))
     result["method"] += "+statistical-v1"
+    from extended_ai import report_signals as extended_signals
+    extra, signals = extended_signals(text)
+    result["extended_statistics"] = extra
+    result["signals"].extend(signals)
+    result["method"] += "+extended-v7"
     from window_ai import analyze_windows, report_signal
     context = analyze_windows(text)
     result['window_analysis'] = context
