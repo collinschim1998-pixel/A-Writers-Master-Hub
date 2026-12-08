@@ -74,7 +74,10 @@ def classifier_result(f, path, lm_id):
         if p.stat().st_size>1000000: raise ValueError('Artifact too large')
         a=json.loads(p.read_text())
         keys=a['features']; expected=list(BASE_KEYS)+(list(LM_KEYS) if a['mode']=='lm' else [])
-        if a['version']!=VERSION or a['mode'] not in ('stats','lm') or keys!=expected or (a['mode']=='lm' and (not lm_id or a.get('lm_id')!=lm_id)): raise ValueError('Feature/model mismatch')
+        if a.get('version') == 'awmh-statistical-v7':
+            from extended_ai import EXTRA_KEYS
+            expected=list(BASE_KEYS)+list(EXTRA_KEYS)+(list(LM_KEYS) if a['mode']=='lm' else [])
+        if a['version'] not in (VERSION,'awmh-statistical-v7') or a['mode'] not in ('stats','lm') or keys!=expected or (a['mode']=='lm' and (not lm_id or a.get('lm_id')!=lm_id)): raise ValueError('Feature/model mismatch')
         if len(a['coef'])!=len(keys) or len(a['mean'])!=len(keys) or len(a['scale'])!=len(keys): raise ValueError('Invalid coefficient lengths')
         if any(k not in f for k in keys): return {'status':'UNAVAILABLE','message':'Classifier requires language-model features that are not available.'}
         z=float(a['intercept'])+sum(float(c)*(f[k]-float(m))/float(s) for k,c,m,s in zip(keys,a['coef'],a['mean'],a['scale']))
@@ -99,6 +102,8 @@ def analyze_statistics(text):
             except Exception as exc: lm={'status':'UNAVAILABLE','message':f'Language-model analysis unavailable ({type(exc).__name__}).'}
             finally: LOCK.release()
         else: lm={'status':'BUSY','message':'Local model is busy. Recheck this document later.'}
+    from extended_ai import extra_features
+    f.update(extra_features(text))
     c=classifier_result(f,os.environ.get('AWH_CLASSIFIER_PATH','').strip(),lm_id)
     return {'status':'READY','version':VERSION,'metrics':{k:round(v,5) for k,v in f.items()},'language_model':lm,'classifier':c}
 

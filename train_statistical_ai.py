@@ -8,6 +8,7 @@ from pathlib import Path
 from collections import Counter
 from statistical_ai import VERSION,BASE_KEYS,LM_KEYS,features,token_losses
 from local_ai_review import extract_text
+from extended_ai import EXTRA_KEYS,extra_features
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__); ap.add_argument('manifest'); ap.add_argument('output'); ap.add_argument('--mode',choices=['stats','lm'],default='stats'); ap.add_argument('--target-fpr',type=float,default=.05); args=ap.parse_args()
@@ -16,7 +17,7 @@ def main():
     from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import roc_auc_score
     import numpy as np
-    manifest=Path(args.manifest).resolve(); keys=list(BASE_KEYS)+(list(LM_KEYS) if args.mode=='lm' else [])
+    manifest=Path(args.manifest).resolve(); keys=list(BASE_KEYS)+list(EXTRA_KEYS)+(list(LM_KEYS) if args.mode=='lm' else [])
     lm_path=os.environ.get('AWH_LM_MODEL_DIR',''); lm_id=os.environ.get('AWH_LM_MODEL_ID','')
     if args.mode=='lm' and (not lm_path or not lm_id): ap.error('Set AWH_LM_MODEL_DIR and AWH_LM_MODEL_ID to the exact local model/version.')
     groups={}; digests=set(); rows={k:[] for k in ['train','calibration','test']}
@@ -29,7 +30,7 @@ def main():
             p=(manifest.parent/row['path']).resolve(); text=extract_text(p)
             digest=hashlib.sha256(' '.join(text.lower().split()).encode()).hexdigest()
             if digest in digests: raise ValueError(f'Duplicate text: {p.name}')
-            digests.add(digest); f=features(text)
+            digests.add(digest); f=features(text); f.update(extra_features(text))
             if args.mode=='lm': f.update(token_losses(text,lm_path)[0])
             rows[split].append(([f[k] for k in keys],int(label=='ai'),group))
     for split,items in rows.items():
@@ -45,6 +46,6 @@ def main():
     if not 0<threshold<=1: raise ValueError('No valid cutoff.')
     def metrics(split):
         p,y=predictions(split); flags=p>=threshold; return {'human_n':int((y==0).sum()),'ai_n':int((y==1).sum()),'false_positive_rate':round(float(flags[y==0].mean()),4),'true_positive_rate':round(float(flags[y==1].mean()),4),'roc_auc':round(float(roc_auc_score(y,p)),4)}
-    artifact={'version':VERSION,'mode':args.mode,'lm_id':lm_id if args.mode=='lm' else None,'features':keys,'coef':model.coef_[0].tolist(),'intercept':float(model.intercept_[0]),'mean':scaler.mean_.tolist(),'scale':scaler.scale_.tolist(),'threshold':threshold,'target_fpr':args.target_fpr,'calibration_metrics':metrics('calibration'),'test_metrics':metrics('test'),'note':'Empirical rates on this corpus only. Not a percent of AI-authored text. No deployment approval implied.'}
+    artifact={'version':'awmh-statistical-v7','mode':args.mode,'lm_id':lm_id if args.mode=='lm' else None,'features':keys,'coef':model.coef_[0].tolist(),'intercept':float(model.intercept_[0]),'mean':scaler.mean_.tolist(),'scale':scaler.scale_.tolist(),'threshold':threshold,'target_fpr':args.target_fpr,'calibration_metrics':metrics('calibration'),'test_metrics':metrics('test'),'note':'Empirical rates on this corpus only. Not a percent of AI-authored text. No deployment approval implied.'}
     Path(args.output).write_text(json.dumps(artifact,indent=2),encoding='utf-8'); print(json.dumps({k:artifact[k] for k in ('threshold','calibration_metrics','test_metrics')},indent=2))
 if __name__=='__main__': main()
