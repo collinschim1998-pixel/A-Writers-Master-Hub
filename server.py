@@ -34,6 +34,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+import payout_cycle
 from local_ai_review import analyze_file, analyze_document_text, MAX_EXTRACTED_CHARS, LOCAL_EXTENSIONS, MAX_REVIEW_BYTES, LOCAL_REVIEW_THRESHOLD
 
 HERE = Path(__file__).resolve().parent
@@ -43,7 +44,7 @@ SESSION_SECONDS = 7 * 24 * 3600
 PASSWORD_ROUNDS = 250_000
 SERVICES = ['Proofreading & Editing', 'Research Guidance', 'Citation Formatting', 'Document Formatting', 'Writing Coaching', 'Quality Review']
 PENDING_SERVICE = 'Pending editor details'
-VALID_STATUSES = ['New', 'Assigned', 'In Progress', 'In Review', 'Revision Requested', 'Approved', 'Delivered', 'Sent to Client', 'Finished', 'Cancelled']
+VALID_STATUSES = ['New', 'Assigned', 'In Progress', 'In Review', 'Revision Requested', 'Approved', 'Delivered', 'Sent to Client', 'Finished', 'Cancelled', 'Needs Clarification']
 UPLOAD_FOLDER = DATABASE.parent / 'uploads'
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 # A provider result is an estimate, not proof of authorship. Review remains human-led.
@@ -444,6 +445,34 @@ def initialize():
         );
         CREATE INDEX IF NOT EXISTS ix_local_overrides_file ON local_review_overrides(task_id,file_id,id);
         ''')
+        # Additive payout-cycle schema; preserve all prior paid amounts and dates.
+        for table, cols in (('tasks', {'last_finished_at':'TEXT','writer_paid_method':'TEXT','bidder_paid_method':'TEXT'}), ('staff_income', {'paid_method':'TEXT'})):
+            current={r['name'] for r in con.execute(f'PRAGMA table_info({table})')}
+            for col, definition in cols.items():
+                if col not in current:
+                    con.execute(f'ALTER TABLE {table} ADD COLUMN {col} {definition}')
+        con.execute("""UPDATE tasks SET last_finished_at=COALESCE(
+            (SELECT MAX(created_at) FROM order_events WHERE task_id=tasks.id AND event_type='Finished'),client_paid_at)
+            WHERE last_finished_at IS NULL AND status='Finished'""")
+        con.execute("""CREATE TABLE IF NOT EXISTS scheduled_payouts (
+            id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+            recipient_type TEXT NOT NULL CHECK(recipient_type IN ('writer','bidder','staff_income')),
+            record_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL REFERENCES users(id),
+            cycle_date TEXT NOT NULL, amount_kes REAL NOT NULL, recorded_at TEXT NOT NULL,
+            UNIQUE(recipient_type,record_id))""")
+        # V8 issue history is additive. Never alter prior financial records.
+        con.execute("""CREATE TABLE IF NOT EXISTS order_issues (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL REFERENCES tasks(id),
+            kind TEXT NOT NULL CHECK(kind IN ('underbid','clarification')),
+            requested_by INTEGER NOT NULL REFERENCES users(id), reason TEXT NOT NULL,
+            requested_units INTEGER, created_at TEXT NOT NULL, prior_status TEXT,
+            prior_deadline TEXT, remaining_seconds INTEGER,
+            resolved_at TEXT, resolved_by INTEGER REFERENCES users(id), resolution TEXT,
+            outcome TEXT, approved_units INTEGER, extra_usd REAL, old_quantity INTEGER,
+            old_usd REAL, new_deadline TEXT)""")
+        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_open_order_issue ON order_issues(task_id,kind) WHERE resolved_at IS NULL")
+        if 'deadline_at_event' not in {r['name'] for r in con.execute('PRAGMA table_info(order_events)')}:
+            con.execute('ALTER TABLE order_events ADD COLUMN deadline_at_event TEXT')
         # Backfill pre-update requests from their linked order's bidder, preserving all records.
         con.execute('''UPDATE client_requests SET bidder_id=(SELECT bidder_id FROM tasks WHERE tasks.id=client_requests.linked_task_id)
                        WHERE bidder_id IS NULL AND linked_task_id IS NOT NULL''')
@@ -691,6 +720,15 @@ def current_rate(con):
 def task_dict(t: sqlite3.Row, role: str, con: sqlite3.Connection | None = None) -> dict[str, Any]:
     obj = dict(t)
     obj['prepared'] = bool(obj.get('prepared_at'))
+    if con is not None:
+        issues = [dict(r) for r in con.execute("SELECT * FROM order_issues WHERE task_id=? AND resolved_at IS NULL ORDER BY id",(obj['id'],))]
+        if role=='client':
+            issues=[{k:r[k] for k in ('id','kind','created_at')} for r in issues if r['kind']=='clarification']
+        elif role=='writer':
+            for r in issues:
+                for k in ('old_usd','extra_usd'):r.pop(k,None)
+        obj['open_issues']=issues
+    else: obj['open_issues']=[]
     obj['has_writer'] = bool(obj.get('writer_id'))
     value = money(obj['order_usd']) * money(obj['usd_kes_rate'])
     revenue = value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
@@ -705,7 +743,9 @@ def task_dict(t: sqlite3.Row, role: str, con: sqlite3.Connection | None = None) 
         revenue_stage = 'Cancelled'
     elif not obj.get('client_paid_at'):
         revenue_stage = 'Pending'
-    elif release_at and datetime.fromisoformat(release_at) > now:
+    elif release_at and payout_cycle.parse(release_at) is None:
+        revenue_stage = 'On Hold'
+    elif release_at and payout_cycle.parse(release_at) > now:
         revenue_stage = 'On Hold'
     else:
         revenue_stage = 'Available'
@@ -721,23 +761,28 @@ def task_dict(t: sqlite3.Row, role: str, con: sqlite3.Connection | None = None) 
                 'writer_net_kes':float(writer_net),'bidder_net_kes':float(bidder_net),
                 'writer_paid_amount_kes': obj.get('writer_paid_amount_kes'),
                 'bidder_paid_amount_kes': obj.get('bidder_paid_amount_kes')})
+    due=payout_cycle.eligible_cycle(obj)
+    obj['payout_cycle_date']=due.date().isoformat() if due else None
+    obj['payout_cycle_enabled']=payout_cycle.enabled()
     obj['revenue_stage'] = revenue_stage
     obj['client_paid'] = bool(obj.get('client_paid_at'))
     obj.update({'revenue_kes': float(revenue), 'writer_pay_kes': float(writer),
                 'bidder_commission_kes': float(bidder), 'owner_balance_kes': float(revenue - writer_net - bidder_net)})
     if role == 'writer':
-        for field in ('order_usd','usd_kes_rate','bidder_id','bidder_name','commission_pct', 'revenue_kes','bidder_commission_kes','bidder_net_kes','bidder_fines_kes','bidder_paid_amount_kes','owner_balance_kes','bidder_paid_at'):
+        for field in ('order_usd','usd_kes_rate','bidder_id','bidder_name','commission_pct', 'revenue_kes','bidder_commission_kes','bidder_net_kes','bidder_fines_kes','bidder_paid_amount_kes','owner_balance_kes','bidder_paid_at','bidder_paid_method'):
             obj.pop(field, None)
     elif role == 'bidder':
-        for field in ('cpp_kes','writer_pay_kes','writer_net_kes','writer_fines_kes','writer_paid_amount_kes','writer_paid_at','owner_balance_kes','writer_id','writer_name'):
+        for field in ('cpp_kes','writer_pay_kes','writer_net_kes','writer_fines_kes','writer_paid_amount_kes','writer_paid_at','owner_balance_kes','writer_id','writer_name','writer_paid_method'):
             obj.pop(field, None)
     elif role == 'client':
-        for field in ('order_usd','usd_kes_rate','bidder_id','bidder_name','commission_pct','revenue_kes','writer_pay_kes','cpp_kes','bidder_commission_kes','owner_balance_kes','writer_paid_at','bidder_paid_at'):
+        for field in ('order_usd','usd_kes_rate','bidder_id','bidder_name','commission_pct','revenue_kes','writer_pay_kes','cpp_kes','bidder_commission_kes','owner_balance_kes','writer_paid_at','bidder_paid_at','writer_paid_method','bidder_paid_method','payout_cycle_date','payout_cycle_enabled'):
             obj.pop(field, None)
     elif role == 'editor':
         obj.pop('owner_balance_kes', None)
         obj.pop('writer_paid_at', None)
         obj.pop('bidder_paid_at', None)
+        obj.pop('writer_paid_method', None)
+        obj.pop('bidder_paid_method', None)
     return obj
 
 
@@ -1426,22 +1471,14 @@ def perform_builtin_review(con, task_id: int, file_row, reviewer_id: int, *, not
                 if own: recipients.append(own)
                 if task['writer_id']: recipients.append(task['writer_id'])
                 if notify_benchmark:
-                    message = (f'Order {task["order_number"]}: uploaded file exactly matches our known '
-                               '100% AI-generated TEST benchmark (verified by file hash, not by AI detection). '
-                               'Please replace this synthetic test file with legitimate work.')
+                    message=f'Order {task["order_number"]}: known AI test file matched. Review required.'
+                elif notify_window:
+                    share=result['window_analysis']['flagged_sentence_percent']
+                    message=f'Order {task["order_number"]}: {share:.1f}% of sentences flagged by AI screening. Review highlights.'
                 elif notify_style:
-                    message = (f'Order {task["order_number"]}: automatic document review flagged {fraction:.1f}% '
-                               'of sentences for writing-pattern review (above the 5% alert threshold). '
-                               'Open AI Detector for full-sentence highlights and PDF report. '
-                               'This is NOT an AI-authorship percentage.')
+                    message=f'Order {task["order_number"]}: {fraction:.1f}% of sentences flagged for editorial review. See highlights.'
                 else:
-                    message = f'Order {task["order_number"]}: local model review recommends human assessment. This is not proof of AI authorship.'
-                if notify_model:
-                    message += ' Local statistical classifier also recommends human review; its score is not a percentage of AI-authored text.' if (notify_benchmark or notify_style) else ''
-                    if not (notify_benchmark or notify_style):
-                        message = f'Order {task["order_number"]}: local statistical classifier recommends human review. Open AI Detector for details. This is not proof of AI authorship.'
-                if notify_window:
-                    message += f" Contextual classifier flagged {result['window_analysis']['flagged_sentence_percent']:.1f}% of qualifying sentences (above 5%); human review only."
+                    message=f'Order {task["order_number"]}: model review recommended. See report.'
                 notify(con,list(set(recipients)),message,task_id)
     return result
 
@@ -1481,116 +1518,7 @@ def get_local_report(task_id: int, file_id: int, request: Request):
 
 
 
-def _local_pdf(report: dict, order_id: int | None, file_id: int | None, checked_at: str | None) -> bytes:
-    """Downloadable document-quality review; always state methodological limits."""
-    from reportlab.lib.utils import simpleSplit
-    from reportlab.pdfbase.ttfonts import TTFont
-    # Use built-in ReportLab fonts: no external assets or network dependency.
-    from reportlab.lib.styles import ParagraphStyle
-    from reportlab.lib.enums import TA_LEFT
-    output=BytesIO()
-    pdf=SimpleDocTemplate(output,pagesize=A4,leftMargin=48,rightMargin=48,
-                          topMargin=52,bottomMargin=50,title='A Writers Master Hub - Document Pattern Review')
-    body=ParagraphStyle('BodyReview',fontName='Helvetica',fontSize=9.3,leading=14,
-                        textColor=colors.HexColor('#323B47'),spaceAfter=8)
-    small=ParagraphStyle('SmallReview',parent=body,fontSize=8.2,leading=12)
-    title=ParagraphStyle('TitleReview',parent=body,fontName='Helvetica-Bold',fontSize=18,leading=23,
-                         textColor=colors.HexColor('#D75B16'),spaceAfter=16)
-    head=ParagraphStyle('HeadReview',parent=body,fontName='Helvetica-Bold',fontSize=11.4,
-                        leading=16,spaceBefore=13,spaceAfter=6)
-    quote=ParagraphStyle('QuoteReview',parent=body,leftIndent=11,rightIndent=8,
-                         borderColor=colors.HexColor('#ECA26D'),borderPadding=8,
-                         borderWidth=.8,backColor=colors.HexColor('#FFF3E9'))
-    story=[Paragraph('A Writers Master Hub | Document Review',title),
-           Paragraph('Private standalone scan · No order attached' if order_id is None else f'<b>Order ID:</b> {order_id} &nbsp;&nbsp; <b>File ID:</b> {file_id}',body),
-           Paragraph(f'<b>Checked:</b> {html_escape(str(checked_at or "Not checked"))}',body),
-           Paragraph('This report identifies repeated or formulaic writing patterns, including possible reworded sentences. '
-                     'It does NOT determine AI authorship or provide a validated AI-generated percentage.',body),
-           Spacer(1,7), Paragraph('Analysis summary',head)]
-    if not report:
-        story.append(Paragraph('No completed review is recorded for this file.',body))
-    else:
-        n=report.get('sentence_count',0)
-        share=report.get('flagged_sentence_percent')
-        share_text='Not available' if share is None else f'{float(share):.1f}% of sentences'
-        status=str(report.get('status','UNKNOWN')).replace('_',' ').title()
-        if report.get('status')=='NO_STRONG_FLAGS' and float(report.get('flagged_sentence_percent') or 0)>5:
-            status='Sentence alert: human review recommended; no submission hold'
-        known_benchmark = report.get('known_ai_test_sample')
-        if known_benchmark:
-            status = 'Known AI-generated test sample (documented origin)' if order_id is None else 'Known AI-generated test sample - submission held pending replacement/review'
-            story.append(Paragraph(
-                '<b>KNOWN AI-GENERATED TEST DOCUMENT - 100% declared AI origin.</b> '
-                'This exact file matches the recorded SHA-256 digest of a previously AI-generated benchmark. '
-                'This is a documented-source identification, NOT a detection model or an AI likelihood score. '
-                'A changed file may not match. Do not extrapolate this finding to other documents.', quote))
-        entries=[('Status',status),('Writing-pattern points',f'{report.get("score") if report.get("score") is not None else "Not scored"} / 100'),
-                 ('Word count',str(report.get('word_count',0))),('Sentences analyzed',str(n)),
-                 ('Sentences flagged for review',f'{report.get("flagged_sentence_count",0)} / {n} ({share_text})'),
-                 ('Notification rule','No team notifications for private scans' if order_id is None else 'Above 5% flagged sentences (NOT AI-written percentage)'),
-                 ('Method',str(report.get('method','local-writing-patterns')))]
-        if known_benchmark:
-            entries.insert(1,('Known test-file origin', '100% AI-generated by documented creation; exact SHA-256 file match (not inferred from style)'))
-        tbl=Table([[Paragraph('<b>'+html_escape(k)+'</b>',small),Paragraph(html_escape(v),small)] for k,v in entries],
-                  colWidths=[164,320],hAlign='LEFT')
-        tbl.setStyle(TableStyle([('VALIGN',(0,0),(-1,-1),'TOP'),
-                                 ('LINEBELOW',(0,0),(-1,-2),.3,colors.HexColor('#E6E8EA')),
-                                 ('BACKGROUND',(0,0),(0,-1),colors.HexColor('#F6F7F9')),
-                                 ('LEFTPADDING',(0,0),(-1,-1),10),('RIGHTPADDING',(0,0),(-1,-1),8),
-                                 ('TOPPADDING',(0,0),(-1,-1),6),('BOTTOMPADDING',(0,0),(-1,-1),6)]))
-        story.extend([tbl,Spacer(1,8),Paragraph('Methods and indicators',head)])
-        for item in report.get('signals',[])[:20]:
-            story.append(Paragraph('<b>'+html_escape(item.get('title','Finding'))+'</b> - '+
-                    html_escape(item.get('detail','')),body))
-        if not report.get('signals'):
-            story.append(Paragraph('No strong recurring writing-pattern findings in the readable text.',body))
-        wa=report.get('window_analysis',{})
-        if wa:
-            story.append(Paragraph('Contextual model review',head))
-            story.append(Paragraph(html_escape(wa.get('message','')),body))
-            if wa.get('status')=='READY':
-                para_share = ('Not available' if wa.get('paraphrase_word_share') is None else f"{wa['paraphrase_word_share']:.2f}%")
-                story.append(Paragraph(f"<b>Generation-review share:</b> {wa['generation_word_share']:.2f}% &nbsp; <b>Conditional paraphrase-review share:</b> {para_share}. Shares of qualifying words flagged, not proven AI text.",body))
-                if wa.get('model_id'):
-                    story.append(Paragraph('Model: '+html_escape(wa['model_id'])+f"; screening threshold {wa['generation_threshold']:.2f}; mean context score {wa['mean_context_score']:.3f} (not AI-content percentage).",small))
-                for row in wa['passages']:
-                    para=row['category']=='paraphrase_review'
-                    style=ParagraphStyle('ContextQuote',parent=quote,backColor=colors.HexColor('#F1E9FF' if para else '#E2F5FA'),borderColor=colors.HexColor('#BCA1E7' if para else '#77C8D8'))
-                    story.append(Paragraph(f"<b>Context sentence {row['sentence_number']} · {'Conditional paraphrase review' if para else 'Generation review'}</b> (contextual score {row['generation_score']:.3f})",small))
-                    story.append(Paragraph(html_escape(row['text']),style))
-                if wa.get('display_truncated'): story.append(Paragraph('First 100 flagged sentences displayed; summary includes all analyzed sentences.',small))
-                story.append(Paragraph('Held-out document evaluation: '+html_escape(json.dumps(wa.get('test_metrics',{}))),small))
-        story.append(Paragraph('Full-sentence passages to review',head))
-        passages=report.get('passages',[])[:32]
-        if not passages:
-            story.append(Paragraph('No specific whole-sentence excerpts were flagged.',body))
-        for idx,x in enumerate(passages,1):
-            story.append(Paragraph(f'<b>{idx}. Sentence {int(x.get("sentence_number") or idx)}: '
-                                   +html_escape(x.get('reason','Pattern'))+'</b>',body))
-            story.append(Paragraph(html_escape(x.get('highlight','')),quote))
-            if x.get('similar_sentence'):
-                story.append(Paragraph('<b>Compared sentence:</b> '+html_escape(x['similar_sentence']),small))
-            story.append(Paragraph('<b>Suggested review:</b> '+html_escape(x.get('guidance','')),small))
-    story.extend([Spacer(1,12),Paragraph('Interpretation and limitations',head),
-                  Paragraph('The 5% notification threshold measures the fraction of complete sentences flagged for '
-                            'editorial review—not the amount of AI-generated text. Patterns can arise in original '
-                            'human writing, academic templates, editing, or ordinary paraphrasing. A writing sample '
-                            'that passes this check is not certified human-written. This method does not compare '
-                            'against the internet or identify plagiarism. Reviewers must read the source document '
-                            'and give the writer an opportunity to respond.',body)])
-    def footer(canvas,document):
-        canvas.saveState()
-        canvas.setFont('Helvetica',8)
-        canvas.setFillColor(colors.HexColor('#77818C'))
-        canvas.drawString(48,28,'A Writers Master Hub  |  Internal quality-review document')
-        canvas.drawRightString(A4[0]-48,28,f'Page {document.page}')
-        canvas.restoreState()
-    pdf.build(story,onFirstPage=footer,onLaterPages=footer)
-    return output.getvalue()
-
-
 # Private scans are deliberately separate from orders, with no saved report or notifications.
-import base64 as _scan_base64
 import tempfile as _scan_tempfile
 import threading as _scan_threading
 _PRIVATE_SCAN_LOCK = _scan_threading.Lock()
@@ -1625,29 +1553,13 @@ def private_ai_scan(request: Request, text: str = Form(default=''), file: Upload
             report=analyze_document_text(text)
         report['private_scan']=True
         checked=timestamp()
-        pdf=_local_pdf(report,None,None,checked)
         from fastapi.responses import JSONResponse
-        return JSONResponse({'report':report,'checked_at':checked,'pdf_base64':_scan_base64.b64encode(pdf).decode('ascii')},headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
+        return JSONResponse({'report':report,'checked_at':checked},headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
     except ValueError as exc:
         raise HTTPException(400,str(exc)) from exc
     finally:
         if file: file.file.close()
         _PRIVATE_SCAN_LOCK.release()
-
-
-@app.get('/api/tasks/{task_id}/local-ai-report-pdf/{file_id}')
-def download_local_report_pdf(task_id:int,file_id:int,request:Request):
-    # Reuse precisely the same permissions and file visibility checks as the
-    # JSON report endpoint, including task owner scoping and deleted-file checks.
-    item=get_local_report(task_id,file_id,request)
-    if item['report'] is None:
-        raise HTTPException(404,'No writing-pattern report exists for this file.')
-    content=_local_pdf(item['report'],task_id,file_id,item['checked_at'])
-    return Response(content=content,media_type='application/pdf',headers={
-        'Content-Disposition':f'attachment; filename="AWMH-order-{task_id}-file-{file_id}-review.pdf"',
-        'Cache-Control':'private, no-store',
-        'X-Content-Type-Options':'nosniff',
-    })
 
 
 @app.post('/api/tasks/{task_id}/local-ai-override/{file_id}')
@@ -1857,7 +1769,7 @@ def record_quality(task_id:int,data:QualityReviewCreate,request:Request):
 def settings(request: Request):
     con, u = session_request(request)
     try:
-        authorize(u, {'admin','editor','bidder'})
+        authorize(u, {'admin','editor','bidder','account_owner'})
         return {'usd_kes_rate': current_rate(con), 'bidder_commission_pct': 10}
     finally: con.close()
 
@@ -1933,7 +1845,8 @@ def check_preparation(title: str, service: str, instructions: str, deadline: str
 def create_task(data: TaskCreate, request: Request):
     con,u=session_request(request,csrf=True)
     try:
-        authorize(u,{'bidder'})  # Server-enforced; admins/editors cannot bypass the UI.
+        authorize(u,{'bidder','admin','account_owner'})
+        is_bidder=u['role']=='bidder'
         if data.writer_id is not None: raise HTTPException(400,'Editors assign writers after preparing the order.')
         if data.priority not in ('Normal','Urgent'): raise HTTPException(400,'Invalid priority.')
         if data.unit_type not in ('Pages','Slides'): raise HTTPException(400,'Choose Pages or Slides.')
@@ -1943,13 +1856,13 @@ def create_task(data: TaskCreate, request: Request):
         if data.source_account_id is None:raise HTTPException(400,'Select the account that received this order.')
         account=con.execute('SELECT id,owner_user_id FROM source_accounts WHERE id=? AND active=1',(data.source_account_id,)).fetchone()
         if not account:raise HTTPException(400,'Choose an active source account.')
-        if u['owner_user_id'] is not None and account['owner_user_id']!=u['owner_user_id']:
+        if (u['role']=='account_owner' and account['owner_user_id']!=u['id']) or (is_bidder and u['owner_user_id'] is not None and account['owner_user_id']!=u['owner_user_id']):
             raise HTTPException(403,'You can record orders only for your account owner’s source accounts.')
         linked_request=None
         if data.client_request_id is not None:
             linked_request=con.execute('SELECT * FROM client_requests WHERE id=?',(data.client_request_id,)).fetchone()
-            if not linked_request or linked_request['status']!='Requested' or linked_request['owner_id']!=account['owner_user_id'] or linked_request['bidder_id']!=u['id']:
-                raise HTTPException(403,'Only the bidder assigned to this client request may record its order.')
+            if not linked_request or linked_request['status']!='Requested' or linked_request['owner_id']!=account['owner_user_id'] or (is_bidder and linked_request['bidder_id']!=u['id']):
+                raise HTTPException(403,'Choose a pending request linked to this source account and your role.')
         rate=current_rate(con)
         now=timestamp()
         try:
@@ -1959,7 +1872,7 @@ def create_task(data: TaskCreate, request: Request):
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (f'Order {num} — {data.quantity} {data.unit_type.lower()}',PENDING_SERVICE,
                      'Awaiting editor instructions and files.','',data.priority,u['id'],None,'New',now,now,
-                     data.unit_type,data.quantity,0,usd,rate,u['id'],10,num,received,None,data.source_account_id,data.client_request_id))
+                     data.unit_type,data.quantity,0,usd,rate,u['id'] if is_bidder else None,10 if is_bidder else 0,num,received,None,data.source_account_id,data.client_request_id))
                 if linked_request:
                     # Use the client's actual instructions as the starting draft, but do not
                     # mark the task prepared: an owner/editor must review and approve them.
@@ -2006,6 +1919,7 @@ def prepare_order(task_id: int, data: PrepareOrder, request: Request):
 def cancel_order(task_id: int, data: CancelOrder, request: Request):
     con,u = session_request(request,csrf=True)
     try:
+        con.execute('BEGIN IMMEDIATE')
         t=fetch_task(con,task_id,u)
         if u['role'] not in ('admin','editor','bidder','account_owner'):
             raise HTTPException(403,'You cannot cancel this order.')
@@ -2029,6 +1943,7 @@ def cancel_order(task_id: int, data: CancelOrder, request: Request):
             con.execute('INSERT INTO messages(task_id,user_id,body,created_at) VALUES(?,?,?,?)',
                         (task_id,u['id'],'ORDER CANCELLED ('+cancel_type+'): '+reason,timestamp()))
             con.execute('INSERT INTO order_events(task_id,event_type,actor_id,created_at) VALUES(?,?,?,?)',(task_id,'Cancelled:'+cancel_type,u['id'],timestamp()))
+            con.execute("UPDATE order_issues SET resolved_at=?,resolved_by=?,outcome='cancelled',resolution='Order cancelled' WHERE task_id=? AND resolved_at IS NULL",(timestamp(),u['id'],task_id))
             con.execute("UPDATE staff_income SET voided_at=?,void_reason=? WHERE order_id=? AND paid_at IS NULL AND voided_at IS NULL",
                         (timestamp(),'Cancelled order: '+reason[:250],task_id))
             if t['client_request_id']:
@@ -2044,6 +1959,8 @@ def assign_task(task_id: int, data: Assign, request: Request, background_tasks: 
     try:
         authorize(u, {'editor', 'admin', 'account_owner'})
         task = fetch_task(con, task_id, u)
+        if con.execute('SELECT 1 FROM order_issues WHERE task_id=? AND resolved_at IS NULL',(task_id,)).fetchone():
+            raise HTTPException(409,'Resolve open order issues before reassigning.')
         if task['status'] not in ('New', 'Assigned'):
             raise HTTPException(409, 'Only new or assigned orders can be repriced or reassigned.')
         if not task['prepared_at'] or not task['deadline'] or task['service']==PENDING_SERVICE:
@@ -2057,6 +1974,8 @@ def assign_task(task_id: int, data: Assign, request: Request, background_tasks: 
         usd = float(task['order_usd'])  # Only bidder records original USD value.
         rate = task['usd_kes_rate']  # Admin-managed rate captured when order was recorded.
         bidder_id = data.bidder_id
+        if task['commission_pct']==0 and task['bidder_id'] is None and bidder_id is not None:
+            raise HTTPException(403,'Direct order: no bidder commission or attribution.')
         if task['created_by'] == task['bidder_id'] and task['bidder_id'] and bidder_id != task['bidder_id']:
             raise HTTPException(403, 'The order was recorded by this bidder; do not change its bidder attribution.')
         if bidder_id and not con.execute("SELECT id FROM users WHERE id=? AND role='bidder'", (bidder_id,)).fetchone():
@@ -2090,11 +2009,14 @@ def update_payout(task_id: int, data: PayoutChange, request: Request):
     con, u = session_request(request, csrf=True)
     try:
         authorize(u, {'admin','account_owner'})
+        con.execute('BEGIN IMMEDIATE')
         task = fetch_task(con, task_id, u)
         if data.recipient not in ('writer', 'bidder'):
             raise HTTPException(400, 'Recipient must be writer or bidder.')
         if task['status'] == 'Cancelled':
             raise HTTPException(409, 'Cancelled orders are not payable.')
+        if data.paid and task['status']=='Needs Clarification':
+            raise HTTPException(409,'Resolve client clarification before recording a payout.')
         if not task['client_paid_at']:
             raise HTTPException(409, 'Confirm the client has paid by marking the order Finished before recording a payout.')
         if data.recipient=='writer' and (not task['writer_id'] or task['cpp_kes'] <= 0):
@@ -2112,9 +2034,16 @@ def update_payout(task_id: int, data: PayoutChange, request: Request):
             staff=con.execute('SELECT owner_user_id FROM users WHERE id=?',(who,)).fetchone()
             if not staff or staff['owner_user_id'] != u['id']:
                 raise HTTPException(403,'Only your team members can be marked paid. Ask the administrator to handle this payout.')
+        if data.paid and task[field]:
+            raise HTTPException(409,'Already marked paid. Undo the existing record before making a correction.')
+        if data.paid and payout_cycle.enabled():
+            due=payout_cycle.eligible_cycle(task)
+            if not due or due>datetime.now(timezone.utc):
+                raise HTTPException(409,'Payment is not yet due: the order must be Finished, complete its full hold, and reach its scheduled Friday.')
         with con:
-            con.execute(f'UPDATE tasks SET {field}=?, {amount_field}=?, updated_at=? WHERE id=?',
-                        (timestamp() if data.paid else None, net_amount if data.paid else None, timestamp(), task_id))
+            method_field=data.recipient+'_paid_method'
+            con.execute(f'UPDATE tasks SET {field}=?, {amount_field}=?, {method_field}=?, updated_at=? WHERE id=?',
+                        (timestamp() if data.paid else None, net_amount if data.paid else None, 'manual' if data.paid else 'manual_hold', timestamp(), task_id))
             con.execute('INSERT INTO messages(task_id,user_id,body,created_at) VALUES(?,?,?,?)',
                         (task_id,u['id'],f'PAYMENT RECORD: {data.recipient} marked {"PAID" if data.paid else "UNPAID"} at net KSh {net_amount:.2f} by {u["name"]}.',timestamp()))
             notify(con, [who], f'Order {task["order_number"]}: {data.recipient} payment marked {"paid" if data.paid else "unpaid"} by {u["name"]}.', task_id)
@@ -2124,13 +2053,141 @@ def update_payout(task_id: int, data: PayoutChange, request: Request):
         return {'ok':True, 'recipient':data.recipient, 'paid':data.paid}
     finally: con.close()
 
+# Writer-reported issues, scoped to the assigned order. Owner records client approval.
+class OrderIssueCreate(BaseModel):
+    kind: str
+    reason: str = Field(min_length=5,max_length=1500)
+    extra_units: int | None = Field(default=None,ge=1,le=10000)
+
+class OrderIssueResolve(BaseModel):
+    decision: str
+    note: str = Field(min_length=5,max_length=2000)
+    extra_units: int | None = Field(default=None,ge=1,le=10000)
+    extra_usd: float = 0
+    client_agreed: bool = False
+    deadline: str = ''
+
+ISSUE_ACTIVE = ('Assigned','In Progress','Revision Requested')
+
+def _deadline_dt(value):
+    if not value: return None
+    try:
+        if len(value)==10: return datetime.combine(date.fromisoformat(value),datetime.min.time().replace(hour=23,minute=59),tzinfo=EAT).astimezone(timezone.utc)
+        dt=datetime.fromisoformat(value)
+        return (dt if dt.tzinfo else dt.replace(tzinfo=EAT)).astimezone(timezone.utc)
+    except (ValueError,TypeError): return None
+
+def _was_late(when,deadline):
+    a,b=_deadline_dt(when),_deadline_dt(deadline)
+    return bool(a and b and a>b)
+
+def _issue_recipients(con,t):
+    owner=owner_user_for_source(con,t['source_account_id'])
+    return [owner,t['bidder_id']] if owner else [*managers(con),t['bidder_id']]
+
+def _issue_message(con,t,u,text):
+    con.execute('INSERT INTO messages(task_id,user_id,body,created_at) VALUES(?,?,?,?)',(t['id'],u['id'],text,timestamp()))
+
+@app.post('/api/tasks/{task_id}/issues',status_code=201)
+def report_order_issue(task_id:int,data:OrderIssueCreate,request:Request):
+    con,u=session_request(request,csrf=True)
+    try:
+        authorize(u,{'writer'})
+        con.execute('BEGIN IMMEDIATE')
+        t=fetch_task(con,task_id,u)
+        if t['writer_id']!=u['id'] or t['status'] not in ISSUE_ACTIVE+('Needs Clarification',):
+            raise HTTPException(409,'This order is not active.')
+        if data.kind not in ('underbid','clarification') or len(data.reason.strip())<5:
+            raise HTTPException(400,'Select an issue and describe it.')
+        if data.kind=='underbid' and (not data.extra_units or t['client_paid_at'] or t['writer_paid_at'] or t['bidder_paid_at']):
+            raise HTTPException(409,'Enter extra units on an unpaid order.')
+        if con.execute('SELECT 1 FROM order_issues WHERE task_id=? AND kind=? AND resolved_at IS NULL',(task_id,data.kind)).fetchone():
+            raise HTTPException(409,'This issue is already open.')
+        if data.kind=='clarification' and t['status']=='Needs Clarification':
+            raise HTTPException(409,'Clarification is already pending.')
+        now=datetime.now(timezone.utc); stamp=now.isoformat(timespec='seconds')
+        remaining=None
+        if data.kind=='clarification':
+            dt=_deadline_dt(t['deadline']);remaining=max(0,int((dt-now).total_seconds())) if dt else 0
+            # Freeze past submission deadlines before extending the task deadline.
+            con.execute("UPDATE order_events SET deadline_at_event=? WHERE task_id=? AND event_type='In Review' AND deadline_at_event IS NULL",(t['deadline'],task_id))
+        cur=con.execute('''INSERT INTO order_issues(task_id,kind,requested_by,reason,requested_units,created_at,prior_status,prior_deadline,remaining_seconds,old_quantity,old_usd)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(task_id,data.kind,u['id'],data.reason.strip(),data.extra_units if data.kind=='underbid' else None,stamp,t['status'],t['deadline'],remaining,t['quantity'],t['order_usd']))
+        if data.kind=='clarification':
+            con.execute("UPDATE tasks SET status='Needs Clarification',updated_at=? WHERE id=?",(stamp,task_id))
+            msg=f'Order {t["order_number"]}: needs client clarification. Deadline paused.'
+            # Client-facing notification contains no private pay or internal underbid information.
+            if t['client_request_id']:
+                req=con.execute('SELECT client_id FROM client_requests WHERE id=?',(t['client_request_id'],)).fetchone()
+                if req:notify_request(con,[req['client_id']],f'Order {t["order_number"]}: please clarify the instructions in your bidder chat.',t['client_request_id'])
+        else:
+            con.execute('UPDATE tasks SET updated_at=? WHERE id=?',(stamp,task_id))
+            msg=f'Order {t["order_number"]}: writer reported an underbid (+{data.extra_units} {t["unit_type"].lower()} requested).'
+        _issue_message(con,t,u,msg+' '+data.reason.strip())
+        notify(con,_issue_recipients(con,t),msg,task_id)
+        con.commit();return {'id':cur.lastrowid,'message':msg}
+    finally:con.close()
+
+@app.post('/api/tasks/{task_id}/issues/{issue_id}/resolve')
+def resolve_order_issue(task_id:int,issue_id:int,data:OrderIssueResolve,request:Request):
+    con,u=session_request(request,csrf=True)
+    try:
+        authorize(u,{'admin','account_owner'})
+        con.execute('BEGIN IMMEDIATE');t=fetch_task(con,task_id,u)
+        if issue_id==0:
+            # Direct owner approval, without requiring the writer to create an issue first.
+            if data.decision!='approve' or not data.client_agreed or not t['writer_id']:
+                raise HTTPException(400,'Confirm client approval on an assigned order.')
+            if con.execute("SELECT 1 FROM order_issues WHERE task_id=? AND kind='underbid' AND resolved_at IS NULL",(task_id,)).fetchone():
+                raise HTTPException(409,'Resolve the existing underbid request instead.')
+            issue_id=con.execute('''INSERT INTO order_issues(task_id,kind,requested_by,reason,requested_units,created_at,prior_status,prior_deadline,old_quantity,old_usd) VALUES(?,?,?,?,?,?,?,?,?,?)''',(task_id,'underbid',u['id'],'Owner recorded client-approved additional work',data.extra_units,timestamp(),t['status'],t['deadline'],t['quantity'],t['order_usd'])).lastrowid
+        issue=con.execute('SELECT * FROM order_issues WHERE id=? AND task_id=? AND resolved_at IS NULL',(issue_id,task_id)).fetchone()
+        if not issue:raise HTTPException(404,'Open issue not found.')
+        note=data.note.strip()
+        if len(note)<5:raise HTTPException(400,'Enter a resolution note.')
+        if t['status']=='Cancelled':raise HTTPException(409,'Order cancelled.')
+        stamp=timestamp();new_deadline=None;units=None;extra=None
+        if issue['kind']=='underbid':
+            if data.decision not in ('approve','reject'):raise HTTPException(400,'Choose approve or decline.')
+            if data.decision=='approve':
+                if not data.client_agreed:raise HTTPException(400,'Confirm client approval first.')
+                if t['status'] not in ISSUE_ACTIVE+('Needs Clarification','In Review') or t['client_paid_at'] or t['writer_paid_at'] or t['bidder_paid_at']:
+                    raise HTTPException(409,'Cannot change quantity after payment or completion.')
+                units=data.extra_units
+                if not units or t['quantity']+units>10000:raise HTTPException(400,'Enter valid additional units.')
+                extra=validate_money(data.extra_usd,label='Additional client amount')
+                new_usd=validate_money(money(t['order_usd'])+money(extra),label='Order total')
+                con.execute('UPDATE order_issues SET old_quantity=?,old_usd=? WHERE id=?',(t['quantity'],t['order_usd'],issue_id))
+                # If scope expands during review, send it back without a quality-revision KPI event.
+                new_status='In Progress' if t['status']=='In Review' else t['status']
+                con.execute('UPDATE tasks SET quantity=?,order_usd=?,status=?,updated_at=? WHERE id=?',(t['quantity']+units,new_usd,new_status,stamp,task_id))
+                msg=f'Order {t["order_number"]}: +{units} {t["unit_type"].lower()} approved. New total: {t["quantity"]+units}.'
+            else:msg=f'Order {t["order_number"]}: underbid request declined.'
+        else:
+            if data.decision!='resume' or t['status']!='Needs Clarification':raise HTTPException(409,'This order is not awaiting clarification.')
+            if issue['prior_status'] not in ISSUE_ACTIVE:raise HTTPException(409,'Invalid previous order status.')
+            if data.deadline.strip():new_deadline=parse_deadline(data.deadline)
+            elif (issue['remaining_seconds'] or 0)>0:
+                new_deadline=(datetime.now(timezone.utc)+timedelta(seconds=issue['remaining_seconds'])).isoformat(timespec='seconds')
+            else:raise HTTPException(400,'Set a new future deadline for this order.')
+            con.execute('UPDATE tasks SET status=?,deadline=?,instructions=?,deadline_alert_sent_at=NULL,updated_at=? WHERE id=?',(issue['prior_status'],new_deadline,t['instructions']+'\n\nClient clarification: '+note,stamp,task_id))
+            msg=f'Order {t["order_number"]}: clarification received. Deadline resumed.'
+        con.execute('UPDATE order_issues SET resolved_at=?,resolved_by=?,resolution=?,outcome=?,approved_units=?,extra_usd=?,new_deadline=? WHERE id=?',(stamp,u['id'],note,data.decision,units,extra,new_deadline,issue_id))
+        _issue_message(con,t,u,msg+' '+note)
+        notify(con,[t['writer_id'],t['bidder_id'],owner_user_for_source(con,t['source_account_id'])],msg,task_id)
+        con.commit();return {'message':msg,'deadline':new_deadline}
+    finally:con.close()
+
 @app.post('/api/tasks/{task_id}/status')
 def change_status(task_id: int, data: StatusChange, request: Request, background_tasks: BackgroundTasks):
     con, u = session_request(request, csrf=True)
     try:
+        con.execute('BEGIN IMMEDIATE')
         task = fetch_task(con, task_id, u)
         status = data.status
         note = data.note.strip()
+        if task['status']=='Needs Clarification':
+            raise HTTPException(409,'Waiting for client clarification. Resume the order first.')
         transitions = {
             'Assigned': {'writer': {'In Progress'}},
             'In Progress': {'writer': {'In Review'}},
@@ -2144,6 +2201,8 @@ def change_status(task_id: int, data: StatusChange, request: Request, background
         if status == 'Revision Requested' and task['writer_id'] and task['status'] not in ('New','Cancelled'):
             if u['role'] in ('admin','editor','account_owner') or (u['role'] in ('client','bidder') and task['created_by']==u['id']):
                 allowed = allowed | {'Revision Requested'}
+        if status in ('Approved','Delivered','Sent to Client','Finished') and con.execute("SELECT 1 FROM order_issues WHERE task_id=? AND kind='underbid' AND resolved_at IS NULL",(task_id,)).fetchone():
+            raise HTTPException(409,'Resolve the underbid request before approving this order.')
         if status not in allowed:
             raise HTTPException(409, 'This status change is not permitted for your role or this stage.')
         if u['role'] == 'writer' and task['writer_id'] != u['id']:
@@ -2177,9 +2236,9 @@ def change_status(task_id: int, data: StatusChange, request: Request, background
             # revenue hold must not be reset and the client's payment record is never erased.
             client_paid=now if status=='Finished' and not task['client_paid_at'] else task['client_paid_at']
             hold_release=(datetime.now(timezone.utc)+timedelta(days=14)).isoformat(timespec='seconds') if status=='Finished' and not task['client_paid_at'] else task['hold_release_at']
-            con.execute('UPDATE tasks SET status=?,work_note=?,delivered_at=?,sent_to_client_at=?,client_paid_at=?,hold_release_at=?,updated_at=? WHERE id=?',
-                        (status, note if status == 'In Review' else task['work_note'], delivered, sent_to_client, client_paid, hold_release, now, task_id))
-            con.execute('INSERT INTO order_events(task_id,event_type,actor_id,created_at) VALUES(?,?,?,?)',(task_id,status,u['id'],now))
+            con.execute('UPDATE tasks SET status=?,work_note=?,delivered_at=?,sent_to_client_at=?,client_paid_at=?,hold_release_at=?,last_finished_at=?,updated_at=? WHERE id=?',
+                        (status, note if status == 'In Review' else task['work_note'], delivered, sent_to_client, client_paid, hold_release, now if status=='Finished' else task['last_finished_at'], now, task_id))
+            con.execute('INSERT INTO order_events(task_id,event_type,actor_id,created_at,deadline_at_event) VALUES(?,?,?,?,?)',(task_id,status,u['id'],now,task['deadline']))
             if status=='Finished' and task['client_request_id']:
                 con.execute("UPDATE client_requests SET status='Completed' WHERE id=?",(task['client_request_id'],))
             if note:
@@ -2403,8 +2462,8 @@ def send_deadline_warnings() -> int:
                 try: remaining=(datetime.fromisoformat(row['deadline'])-now).total_seconds()
                 except (ValueError,TypeError):continue
                 if 0 < remaining <= 10800:
-                    claimed=con.execute('UPDATE tasks SET deadline_alert_sent_at=? WHERE id=? AND deadline_alert_sent_at IS NULL',
-                                        (timestamp(),row['id'])).rowcount
+                    claimed=con.execute("UPDATE tasks SET deadline_alert_sent_at=? WHERE id=? AND deadline_alert_sent_at IS NULL AND status IN ('Assigned','In Progress','In Review','Revision Requested','Approved') AND deadline=?",
+                                        (timestamp(),row['id'],row['deadline'])).rowcount
                     if claimed:
                         users=[row['writer_id'],*managers(con)]
                         notify(con,users,f'URGENT: Order {row["order_number"]} is due within 3 hours.',row['id'])
@@ -2413,11 +2472,59 @@ def send_deadline_warnings() -> int:
     return fired
 
 
+def run_scheduled_payouts(now=None):
+    """Idempotent accounting-only payouts; never initiates an external transfer."""
+    now=now or datetime.now(timezone.utc)
+    cycle=payout_cycle.current_cycle(now)
+    if not payout_cycle.enabled() or cycle is None:return 0
+    con=db();count=0;stamp=now.astimezone(timezone.utc).isoformat(timespec='seconds')
+    try:
+        con.execute('BEGIN IMMEDIATE')
+        with con:
+            rows=con.execute("SELECT * FROM tasks WHERE status='Finished' AND client_paid_at IS NOT NULL AND hold_release_at IS NOT NULL").fetchall()
+            admins=[x['id'] for x in con.execute("SELECT id FROM users WHERE role='admin'")]
+            def claim(task,kind,record_id,uid,amount,due):
+                if not uid or amount<=0 or not due or due>cycle:return False
+                return bool(con.execute("""INSERT OR IGNORE INTO scheduled_payouts
+                    (task_id,recipient_type,record_id,recipient_id,cycle_date,amount_kes,recorded_at) VALUES(?,?,?,?,?,?,?)""",
+                    (task['id'],kind,record_id,uid,due.date().isoformat(),amount,stamp)).rowcount)
+            for task in rows:
+                due=payout_cycle.eligible_cycle(task)
+                if not due or due>cycle:continue
+                totals=task_dict(task,'admin',con)
+                owner=owner_user_for_source(con,task['source_account_id'])
+                for kind in ('writer','bidder'):
+                    uid=task[kind+'_id'];amount=totals[kind+'_net_kes']
+                    if task[kind+'_paid_at'] or task[kind+'_paid_method']=='manual_hold' or not claim(task,kind,task['id'],uid,amount,due):continue
+                    con.execute(f"UPDATE tasks SET {kind}_paid_at=?,{kind}_paid_amount_kes=?,{kind}_paid_method='scheduled' WHERE id=?",(stamp,amount,task['id']))
+                    notify(con,[uid,owner,*admins],f'Order {task["order_number"]}: {kind} KSh {amount:,.2f} marked paid in the {due.date()} Friday accounting cycle. This is an internal record, not confirmation of money transfer.',task['id'])
+                    count+=1
+                extras=con.execute("SELECT * FROM staff_income WHERE order_id=? AND paid_at IS NULL AND voided_at IS NULL AND COALESCE(paid_method,'')<>'manual_hold'",(task['id'],)).fetchall()
+                for x in extras:
+                    extra_due=payout_cycle.eligible_cycle(task,x['created_at']);amount=float(money(x['amount_kes']))
+                    if not claim(task,'staff_income',x['id'],x['recipient_id'],amount,extra_due):continue
+                    con.execute("UPDATE staff_income SET paid_at=?,paid_method='scheduled' WHERE id=?",(stamp,x['id']))
+                    notify(con,[x['recipient_id'],*admins],f'Order {task["order_number"]}: recorded earnings KSh {amount:,.2f} marked paid in the {extra_due.date()} Friday accounting cycle. No external transfer was made.',task['id'])
+                    count+=1
+        return count
+    finally:con.close()
+
+@app.get('/api/payout-schedule')
+def payout_schedule(request:Request):
+    con,u=session_request(request)
+    try:
+        authorize(u,{'admin','account_owner','editor','writer','bidder'})
+        return payout_cycle.cycle_info(datetime.now(timezone.utc))
+    finally:con.close()
+
 async def deadline_warning_loop():
     while True:
         try: await asyncio.to_thread(send_deadline_warnings)
         except asyncio.CancelledError: raise
         except Exception as exc: print(f'Deadline warning check failed: {exc}',flush=True)
+        try: await asyncio.to_thread(run_scheduled_payouts)
+        except asyncio.CancelledError: raise
+        except Exception as exc: print(f'Scheduled payout check failed: {type(exc).__name__}',flush=True)
         await asyncio.sleep(45)
 
 
@@ -2456,6 +2563,7 @@ def add_fine(data:FineCreate,request:Request):
     con,u=session_request(request,csrf=True)
     try:
         authorize(u,{'admin','account_owner'})
+        con.execute('BEGIN IMMEDIATE')
         recipient=con.execute("SELECT * FROM users WHERE id=? AND role IN ('writer','bidder')",(data.recipient_id,)).fetchone()
         if not recipient:raise HTTPException(400,'Choose a writer or bidder.')
         if u['role']=='account_owner':
@@ -2528,11 +2636,18 @@ def staff_income(request: Request):
         authorize(u, {'admin', 'editor', 'account_owner'})
         where, params = ('1=1', []) if u['role'] == 'admin' else ('s.recipient_id=?', [u['id']])
         rows = con.execute(f'''SELECT s.id,s.recipient_id,r.name AS recipient_name,r.role,
-              s.order_id,t.order_number,s.amount_kes,s.description,s.created_at,s.paid_at,s.voided_at,s.void_reason
+              s.order_id,t.order_number,s.amount_kes,s.description,s.created_at,s.paid_at,s.paid_method,s.voided_at,s.void_reason
               FROM staff_income s JOIN users r ON r.id=s.recipient_id
               LEFT JOIN tasks t ON t.id=s.order_id
               WHERE {where} ORDER BY s.id DESC''',params).fetchall()
-        return [dict(x) for x in rows]
+        result=[]
+        for x in rows:
+            item=dict(x)
+            linked=con.execute('SELECT * FROM tasks WHERE id=?',(x['order_id'],)).fetchone() if x['order_id'] else None
+            due=payout_cycle.eligible_cycle(linked,x['created_at']) if linked and not x['voided_at'] else None
+            item['payout_cycle_date']=due.date().isoformat() if due else None
+            result.append(item)
+        return result
     finally: con.close()
 
 
@@ -2564,15 +2679,20 @@ def pay_staff_income(item_id: int, data: StaffIncomePaid, request: Request):
     con, u = session_request(request, csrf=True)
     try:
         authorize(u, {'admin'})
+        con.execute('BEGIN IMMEDIATE')
         item = con.execute('SELECT * FROM staff_income WHERE id=?',(item_id,)).fetchone()
         if not item: raise HTTPException(404,'Earnings record not found.')
         if item['voided_at']:
             raise HTTPException(409,'This earnings record was voided after the order was cancelled.')
         if item['order_id']:
-            t=con.execute('SELECT status FROM tasks WHERE id=?',(item['order_id'],)).fetchone()
+            t=con.execute('SELECT * FROM tasks WHERE id=?',(item['order_id'],)).fetchone()
             if t and t['status']=='Cancelled':raise HTTPException(409,'Cancelled orders cannot generate new personal payouts.')
+            if data.paid and payout_cycle.enabled():
+                due=payout_cycle.eligible_cycle(t,item['created_at']) if t else None
+                if not due or due>datetime.now(timezone.utc):raise HTTPException(409,'Linked earnings are not due until the eligible Friday cycle.')
+        if data.paid and item['paid_at']:raise HTTPException(409,'Already marked paid.')
         with con:
-            con.execute('UPDATE staff_income SET paid_at=? WHERE id=?',(timestamp() if data.paid else None,item_id))
+            con.execute('UPDATE staff_income SET paid_at=?,paid_method=? WHERE id=?',(timestamp() if data.paid else None,'manual' if data.paid else 'manual_hold',item_id))
             notify(con,[item['recipient_id']],f'Earnings #{item_id} marked {"paid" if data.paid else "unpaid"} by administrator.',item['order_id'])
         return {'ok':True}
     finally: con.close()
@@ -2642,7 +2762,7 @@ def _statement_story(report_user, month, rows, summary, extra_rows=None, fines=N
         story.append(Paragraph('Recorded fines (applied to unpaid, linked order earnings only)',ParagraphStyle('SubHead3',parent=styles['Heading3'],fontSize=10,textColor=navy,spaceAfter=5)))
         for f in fines:
             story.append(Paragraph(f'{_pdf_p(_pdf_date(f["created_at"]))}: {_pdf_p(f["reason"])} — {_pdf_money(f["amount_kes"])} ({_pdf_p(f["status"])})',small))
-    story.extend([Spacer(1,8),Paragraph('Figures reflect the internal records at generation time. Paid is an administrator-recorded status; it is not bank confirmation. Cancelled orders have no current payable value. Previously recorded payouts remain on record.',note),
+    story.extend([Spacer(1,8),Paragraph('Figures reflect the internal records at generation time. Paid can be recorded manually or by the Friday accounting scheduler; it is not bank confirmation. Scheduled records do not transfer money. Cancelled orders have no current payable value. Previously recorded payouts remain on record.',note),
                   Paragraph('Questions about a statement should be directed to the A Writers Master Hub administrator.',tiny)])
     return story
 
@@ -2694,6 +2814,10 @@ def _make_income_pdf(con, subject, month: str | None = None):
         if entry['revenue_stage']=='Available':available+=amount
         if is_paid:recorded_paid+=money(t['writer_paid_amount_kes'] if role=='writer' and t['writer_paid_amount_kes'] is not None else t['bidder_paid_amount_kes'] if role=='bidder' and t['bidder_paid_amount_kes'] is not None else amount)
         payment_label=('Paid' if is_paid else 'Unpaid') if role in ('writer','bidder') else ('Client paid' if t['client_paid_at'] else 'Pending')
+        if role in ('writer','bidder') and is_paid:
+            if t[role+'_paid_method']=='scheduled':payment_label='Paid (cycle record)'
+            snapshot=t[role+'_paid_amount_kes']
+            if snapshot is not None:amount=money(snapshot)
         status_label=t['status'] + (' / '+entry['revenue_stage'] if entry['revenue_stage'] in ('On Hold','Available') else '')
         ledger.append([t['order_number'] or f'#{t["id"]}',t['received_date'] or _pdf_date(t['created_at']),status_label,_pdf_money(amount), payment_label])
     extras=[];extra_total=Decimal(0);extra_paid=Decimal(0)
@@ -2716,7 +2840,7 @@ def _make_income_pdf(con, subject, month: str | None = None):
                 continue
             extra_total+=money(x['amount_kes'])
             if x['paid_at']:extra_paid+=money(x['amount_kes'])
-            extras.append([_pdf_date(x['created_at']), (f'{x["order_number"]}: ' if x['order_number'] else '')+x['description'],_pdf_money(x['amount_kes']) + (' / Paid' if x['paid_at'] else ' / Unpaid')])
+            extras.append([_pdf_date(x['created_at']), (f'{x["order_number"]}: ' if x['order_number'] else '')+x['description'],_pdf_money(x['amount_kes']) + (' / Paid (cycle record)' if x['paid_at'] and x['paid_method']=='scheduled' else ' / Paid' if x['paid_at'] else ' / Unpaid')])
     fine_rows=[];open_fines=Decimal(0)
     if role in ('writer','bidder'):
         if all_time:
@@ -2823,9 +2947,9 @@ def _kpi(con, role, uid):
     if ids:
         qmarks=','.join('?'*len(ids))
         if role=='writer':
-            events=con.execute(f'SELECT e.event_type,e.created_at,t.deadline FROM order_events e JOIN tasks t ON t.id=e.task_id WHERE e.task_id IN ({qmarks})',ids).fetchall()
+            events=con.execute(f'SELECT e.event_type,e.created_at,COALESCE(e.deadline_at_event,t.deadline) AS deadline FROM order_events e JOIN tasks t ON t.id=e.task_id WHERE e.task_id IN ({qmarks})',ids).fetchall()
             other['revisions']=sum(e['event_type']=='Revision Requested' for e in events)
-            other['late']=sum(e['event_type']=='In Review' and bool(e['deadline']) and e['created_at']>e['deadline'] for e in events)
+            other['late']=sum(e['event_type']=='In Review' and _was_late(e['created_at'],e['deadline']) for e in events)
             rows=con.execute(f'''SELECT q.task_id,q.ai_percentage,q.grammar_issues
              FROM quality_reviews q JOIN (SELECT task_id,MAX(id) AS mx FROM quality_reviews
              WHERE task_id IN ({qmarks}) GROUP BY task_id) last ON last.mx=q.id''',ids).fetchall()

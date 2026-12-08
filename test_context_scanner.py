@@ -40,20 +40,16 @@ class TestScanner(unittest.TestCase):
         for role in ('writer','account_owner','admin','editor'):
             c,h=self.client(role)
             for kwargs in ({'data':{'text':TEXT}},{'files':{'file':('test.txt',TEXT.encode(),'text/plain')}}):
-                r=c.post('/api/private-ai-scan',headers=h,**kwargs);self.assertEqual(r.status_code,200,r.text[:1000]);data=r.json();self.assertEqual(data['report']['window_analysis']['status'],'NOT_CONFIGURED');self.assertTrue(base64.b64decode(data['pdf_base64']).startswith(b'%PDF-'));self.assertEqual(r.headers['cache-control'],'private, no-store')
+                r=c.post('/api/private-ai-scan',headers=h,**kwargs);self.assertEqual(r.status_code,200,r.text[:1000]);data=r.json();self.assertEqual(data['report']['window_analysis']['status'],'NOT_CONFIGURED');self.assertNotIn('pdf_base64',data);self.assertEqual(r.headers['cache-control'],'private, no-store')
         self.assertEqual(c.post('/api/private-ai-scan',headers=h,data={'text':TEXT},files={'file':('test.txt',b'x')}).status_code,400)
         self.assertEqual(c.post('/api/private-ai-scan',headers=h,files={'file':('test.exe',b'x')}).status_code,400)
         with db() as con:
             self.assertEqual(con.execute('select count(*) from local_ai_reviews').fetchone()[0],0)
             self.assertEqual(con.execute('select count(*) from notifications').fetchone()[0],0)
-    def test_contextual_model_pdf(self):
+    def test_contextual_model_scan(self):
         p=ROOT/'fixture.json';fake_model(p);os.environ['AWH_WINDOW_CLASSIFIER_PATH']=str(p)
         try:
-            c,h=self.client('writer');r=c.post('/api/private-ai-scan',headers=h,data={'text':TEXT});self.assertEqual(r.status_code,200,r.text[:1000]);data=r.json();w=data['report']['window_analysis'];self.assertEqual(w['status'],'READY');self.assertEqual(w['paraphrase_word_share'],100);self.assertEqual(w['generation_word_share'],0);self.assertTrue(all(x['category']=='paraphrase_review' for x in w['passages'])); pdf=base64.b64decode(data['pdf_base64']);self.assertTrue(pdf.startswith(b'%PDF-'))
-            from pypdf import PdfReader
-            import io
-            t=' '.join(page.extract_text() for page in PdfReader(io.BytesIO(pdf)).pages);self.assertIn('Private standalone scan',t);self.assertIn('Conditional paraphrase review',t)
-            if os.environ.get('AWMH_TEST_PDF_PATH'):Path(os.environ['AWMH_TEST_PDF_PATH']).write_bytes(pdf)
+            c,h=self.client('writer');r=c.post('/api/private-ai-scan',headers=h,data={'text':TEXT});self.assertEqual(r.status_code,200,r.text[:1000]);data=r.json();w=data['report']['window_analysis'];self.assertEqual(w['status'],'READY');self.assertEqual(w['paraphrase_word_share'],100);self.assertEqual(w['generation_word_share'],0);self.assertTrue(all(x['category']=='paraphrase_review' for x in w['passages'])); self.assertNotIn('pdf_base64',data)
         finally: os.environ.pop('AWH_WINDOW_CLASSIFIER_PATH',None)
 
 if __name__=='__main__': unittest.main()
